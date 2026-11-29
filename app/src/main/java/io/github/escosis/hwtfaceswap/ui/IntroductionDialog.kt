@@ -163,6 +163,7 @@ private fun IntroductionBullet(item: IntroductionListItem, onCopyMall: () -> Uni
     val colors = MiuixTheme.colorScheme
     val text = buildAnnotatedString {
         item.parts.forEach { part ->
+            val start = length
             if (part.url == IntroductionContent.VMALL_URL) {
                 // 仅复制完整商城网址；点击时重新核对 owner 与当前模态槽，不使用 Url 默认导航。
                 withLink(LinkAnnotation.Clickable(
@@ -171,6 +172,7 @@ private fun IntroductionBullet(item: IntroductionListItem, onCopyMall: () -> Uni
                     linkInteractionListener = { onCopyMall() },
                 )) { append(part.text) }
             } else append(part.text)
+            if (part.bold) addStyle(SpanStyle(fontWeight = FontWeight.Bold), start, length)
         }
     }
     Row(Modifier.fillMaxWidth()) {

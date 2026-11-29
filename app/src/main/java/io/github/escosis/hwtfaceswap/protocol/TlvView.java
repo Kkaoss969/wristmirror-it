@@ -101,12 +101,22 @@ public final class TlvView {
         public final String id,version;
 
         public final Long type,expandType;
+        /** Nonzero only for extended IDs verified by the modern list reader; only activation may address them. */
+        public final int extendedIdBytes;
 
-        public Face(String id,String version,Long type,Long expand) { this.id=id;this.version=version;this.type=type;this.expandType=expand; }
+        public Face(String id,String version,Long type,Long expand) { this(id,version,type,expand,0); }
+        Face(String id,String version,Long type,Long expand,int extendedIdBytes) {
+            this.id=id;this.version=version;this.type=type;this.expandType=expand;this.extendedIdBytes=extendedIdBytes;
+        }
 
-        public boolean validResource() { try { Core.resource(id,version);return true; } catch(IOException e) { return false; } }
+        public boolean validResource() {
+            if(extendedIdBytes!=0)return false;
+            try { Core.resource(id,version);return true; } catch(IOException e) { return false; }
+        }
 
-        public String toString() { return Core.clean(id)+"_"+Core.clean(version)+"  type(raw)="+type+" expand(raw)="+expandType; }
+        public String diagnosticId() { return extendedIdBytes==0?id:"<extended-id:"+extendedIdBytes+">"; }
+
+        public String toString() { return Core.clean(diagnosticId())+"_"+Core.clean(version)+"  type(raw)="+type+" expand(raw)="+expandType; }
 
     }
 

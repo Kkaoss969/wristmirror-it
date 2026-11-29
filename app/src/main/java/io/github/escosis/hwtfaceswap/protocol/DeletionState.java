@@ -2,7 +2,6 @@ package io.github.escosis.hwtfaceswap.protocol;
 
 import java.io.IOException;
 import java.util.List;
-import java.nio.charset.StandardCharsets;
 
 /** 纯粹记录删除观察的状态机；绝不请求文件或激活其他表盘。
  * 原生 27/03 的 operation=2 与 27/05 的 reportType=3 是不同字段。
@@ -52,14 +51,6 @@ public final class DeletionState {
         deleteReportObserved=true;signalGeneration++;consecutiveAbsences=0;phase=Phase.WAIT_LIST;reason="DELETE_REPORT_THREE_WAIT_NEW_LIST";
         return Action.QUERY;
     }
-    private static boolean observedText(String text) {
-        if(text==null||text.isEmpty())return false;
-        byte[] bytes=text.getBytes(StandardCharsets.UTF_8);
-        try{return bytes.length<=32&&text.equals(Core.utf8(bytes));}catch(IOException e){return false;}
-    }
-    private static boolean observedFace(TlvView.Face face) {
-        return face!=null&&observedText(face.id)&&observedText(face.version)&&face.type!=null&&face.type.longValue()>=0&&face.type.longValue()<=0xffffffffL&&(face.expandType==null||(face.expandType.longValue()>=0&&face.expandType.longValue()<=0xffffffffL));
-    }
     public void list(List<TlvView.Face> faces,int generation,boolean ownQuery,long querySerial) {
         listObservations++;
         if(terminal()||phase!=Phase.WAIT_LIST||!ownQuery||signalGeneration==0||generation!=signalGeneration||querySerial<=0||querySerial<=lastObservedQuery)return;
@@ -67,7 +58,7 @@ public final class DeletionState {
         if(faces==null){fail("DELETE_LIST_MISSING",null);return;}
         if(faces.size()>TlvView.MAX_FIELDS){fail("DELETE_LIST_LIMIT",null);return;}
         idAbsent=true;versionAbsent=true;currentCount=0;newCurrentId=null;boolean validCurrent=true;
-        for(TlvView.Face face:faces){if(!observedFace(face)){fail("DELETE_LIST_INVALID",null);return;}if(id.equals(face.id)){idAbsent=false;if(version.equals(face.version))versionAbsent=false;}if(FacePolicy.current(face)){currentCount++;newCurrentId=face.id;if(!face.validResource())validCurrent=false;}}
+        for(TlvView.Face face:faces){if(!Wire.observedFace(face)){fail("DELETE_LIST_INVALID",null);return;}if(id.equals(face.id)){idAbsent=false;if(version.equals(face.version))versionAbsent=false;}if(FacePolicy.current(face)){currentCount++;newCurrentId=face.diagnosticId();if(!face.validResource())validCurrent=false;}}
         if(!idAbsent){consecutiveAbsences=0;reason=versionAbsent?"DELETE_VERSION_ABSENT_BUT_ID_STILL_PRESENT":"DELETE_TARGET_STILL_LISTED";return;}
         if(wasCurrent&&(currentCount!=1||!validCurrent)){consecutiveAbsences=0;reason="DELETE_TARGET_ABSENT_WAIT_UNIQUE_VALID_CURRENT_MARKER";return;}
         consecutiveAbsences++;

@@ -231,7 +231,14 @@ public final class AppRuntime implements WatchConnection.Listener,WatchfaceManag
     public synchronized void onReady(long epoch,LinkCapabilities caps){
         if(epoch!=connection.epoch()||this.epoch!=epoch||removalBlocksCurrent())return;
         kind="";stage="";operationDetail="";message="";active=false;failed=false;progress=null;replacementIdentity=null;deletionIdentity=null;activationIdentity=null;operationRevision++;
-        publish();watchfaces.authenticated(epoch);
+        publish();
+        if(connection.watchfacesReady())watchfaces.authenticated(epoch);
+    }
+    @Override public boolean expectsClassicWatchfacePacket(long epoch,int service,int command){
+        return !removalBlocksCurrent()&&watchfaces.expectsClassicPacket(epoch,service,command);
+    }
+    @Override public void onClassicWatchfaceReplyRejected(long epoch,int service,int command,String code){
+        if(!removalBlocksCurrent())watchfaces.classicReplyRejected(epoch,service,command,code);
     }
     public void onPacket(long epoch,int service,int command,byte[] body,boolean encrypted){if(removalBlocksCurrent())return;watchfaces.packet(epoch,service,command,body,encrypted);}
     public void onClosed(long closedEpoch,String reason){watchfaces.closed(closedEpoch,reason);}
@@ -299,7 +306,7 @@ public final class AppRuntime implements WatchConnection.Listener,WatchfaceManag
         if(identity==null||current==null||current.identity!=identity||activationIdentity!=identity||watchfaces.activationIdentity()!=identity)return;
         message=error;publish();
     }
-    public void onPreparedDeletion(TlvView.Face face,long epoch){if(epoch!=connection.epoch()||!connection.ready())return;for(Observer o:observers)o.deletionPrepared(face,epoch);}
+    public void onPreparedDeletion(TlvView.Face face,long epoch){if(epoch!=connection.epoch()||!connection.watchfacesReady())return;for(Observer o:observers)o.deletionPrepared(face,epoch);}
     public synchronized void onError(String msg){
         // 含缺失条目的列表不再作为错误上报（完整行照常可用）；保留旧码的兜底文案，避免任何历史路径把连接问题写错。
         message="WIRE_FACE_LIST_INCOMPLETE".equals(msg)

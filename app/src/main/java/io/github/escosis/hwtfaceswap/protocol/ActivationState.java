@@ -1,7 +1,6 @@
 package io.github.escosis.hwtfaceswap.protocol;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
@@ -28,9 +27,23 @@ public final class ActivationState {
 
     /** Captures the original installed resource key; no version increment is performed. */
     public ActivationState(String id, String version) throws IOException {
-        Core.resource(id, version);
+        this(id, version, 0);
+    }
+
+    public ActivationState(TlvView.Face face) throws IOException {
+        this(face.id, face.version, FacePolicy.canActivateExtendedId(face) ? face.extendedIdBytes : 0);
+    }
+
+    public final int extendedIdBytes;
+    private ActivationState(String id, String version, int extendedIdBytes) throws IOException {
+        if (extendedIdBytes == 0) Core.resource(id, version);
         this.id = id;
         this.version = version;
+        this.extendedIdBytes = extendedIdBytes;
+    }
+
+    public String diagnosticId() {
+        return extendedIdBytes == 0 ? id : "<extended-id:" + extendedIdBytes + ">";
     }
 
     public boolean matches(String id, String version) {
@@ -91,27 +104,6 @@ public final class ActivationState {
         return Action.NONE;
     }
 
-    // Match Wire's observed text contract, not Core.resource's stricter target syntax.
-    private static boolean observedText(String text) {
-        if (text == null || text.isEmpty() || text.length() > 32) return false;
-        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
-        try {
-            return bytes.length <= 32 && text.equals(Core.utf8(bytes));
-        } catch (IOException e) {
-            return false;
-        }
-    }
-
-    private static boolean observedNumber(Long value) {
-        return value != null && value.longValue() >= 0 && value.longValue() <= 0xffffffffL;
-    }
-
-    private static boolean observedFace(TlvView.Face face) {
-        return face != null && observedText(face.id) && observedText(face.version)
-                && observedNumber(face.type)
-                && (face.expandType == null || observedNumber(face.expandType));
-    }
-
     /**
      * Only a new locally owned query created after the successful operation can confirm.
      * Unsupported numeric resource text on unrelated entries remains displayable. Every
@@ -138,7 +130,7 @@ public final class ActivationState {
         }
         TlvView.Face target = null;
         for (TlvView.Face face : faces) {
-            if (!observedFace(face)) {
+            if (!Wire.observedFace(face)) {
                 fail("ACTIVATION_LIST_INVALID", null);
                 return;
             }
@@ -162,7 +154,7 @@ public final class ActivationState {
             fail("ACTIVATION_TARGET_INSTALLED_VERSION_CHANGED", null);
             return;
         }
-        if (!FacePolicy.canActivate(target)) {
+        if (!FacePolicy.canActivate(target) || target.extendedIdBytes != extendedIdBytes) {
             fail("ACTIVATION_TARGET_NO_LONGER_ACTIVATABLE", null);
             return;
         }
@@ -193,7 +185,8 @@ public final class ActivationState {
 
     /** Resource/response metadata only; no credentials, HWT content or unrelated face text. */
     public String summary() {
-        return "phase=" + phase + " reason=" + Core.clean(reason) + " id=" + id + " version=" + version
+        return "phase=" + phase + " reason=" + Core.clean(reason) + " id=" + diagnosticId() + " version=" + version
+                + " extended_id_bytes=" + extendedIdBytes
                 + " operation_error=" + operationError + " need=" + need + " operation_echo=" + operationEcho
                 + " report_type=" + reportType + " report_error=" + reportError
                 + " operation_observed=" + operationObserved + " report_one_observed=" + reportOneObserved

@@ -108,6 +108,7 @@ public final class WatchfaceManager {
     private final Map<String,String> names=new HashMap<>();
     private long listAt,listEpoch,serial;
     private long parametersRequestedEpoch = -1;
+    private long classicParametersPendingEpoch = -1;
     private Query query;
     private Op active,last;
     private final ArrayDeque<Op> history=new ArrayDeque<>();
@@ -129,20 +130,22 @@ public final class WatchfaceManager {
     /** 界面读取已发布的不可变观察值，不直接访问串行执行器的可变查询状态。 */
     public boolean replacementListFresh(long expectedEpoch){
         ListObservation o=observation;long age=SystemClock.elapsedRealtime()-o.at;
-        return o.usable&&o.at!=0&&o.epoch==expectedEpoch&&connection.epoch()==expectedEpoch&&connection.ready()&&age>=0&&age<=REPLACEMENT_LIST_AGE;
+        return o.usable&&o.at!=0&&o.epoch==expectedEpoch&&connection.epoch()==expectedEpoch&&connection.watchfacesReady()&&age>=0&&age<=REPLACEMENT_LIST_AGE;
     }
     /** 删除确认仍使用独立三十秒观察值；不因共用展示会话扩大原协议前检窗口。 */
     public boolean deletionListFresh(long expectedEpoch){
         ListObservation o=observation;long age=SystemClock.elapsedRealtime()-o.at;
-        return o.usable&&o.at!=0&&o.epoch==expectedEpoch&&connection.epoch()==expectedEpoch&&connection.ready()&&age>=0&&age<=DELETE_LIST_AGE;
+        return o.usable&&o.at!=0&&o.epoch==expectedEpoch&&connection.epoch()==expectedEpoch&&connection.watchfacesReady()&&age>=0&&age<=DELETE_LIST_AGE;
     }
     private abstract static class Op {
         final String id,version; final long epoch,started=SystemClock.elapsedRealtime();long finished;int listQueries;
         Op(String i,String v,long e){id=i;version=v;epoch=e;}
         boolean matches(String i,String v){return id.equals(i)&&version.equals(v);}
+        String diagnosticId(){return id;}
     }
     private static class Replace extends Op {
         final ReplacementState state;final DirectInstallState directState;final HwtSource.Snapshot source;final ReplacementRequest request;final ConfirmationWait confirmationWait=new ConfirmationWait();FileTransfer file;long postAt;boolean fileResultSeen;
+        boolean classicEarlyReportTwo;Long classicEarlyReportError;
         Replace(TlvView.Face face,String version,HwtSource.Snapshot source,long epoch,ReplacementRequest request)throws IOException{
             super(face.id,version,epoch);this.request=request;this.source=source;
             state=request.directInstall?null:new ReplacementState(face.id,face.version,version);
@@ -163,8 +166,10 @@ public final class WatchfaceManager {
     }
     private static final class Activate extends Op {
         final ActivationState state;final ActivationRequest request;long acceptedAt=-1;
-        Activate(TlvView.Face f,long epoch,ActivationRequest request)throws IOException{super(f.id,f.version,epoch);state=new ActivationState(f.id,f.version);this.request=request;}
+        Activate(TlvView.Face f,long epoch,ActivationRequest request)throws IOException{super(f.id,f.version,epoch);state=new ActivationState(f);this.request=request;}
+        @Override String diagnosticId(){return state.diagnosticId();}
     }
+    private static boolean extendedActivation(Op op){return op instanceof Activate&&((Activate)op).state.extendedIdBytes>0;}
     private static final class NamesRun {
         final long epoch;final List<TlvView.Face> sourceFaces;final NameQueryState state;final int language;
         NamesRun(long epoch,List<TlvView.Face> faces,Set<String> known,int language)throws IOException{this.epoch=epoch;sourceFaces=faces;state=new NameQueryState(faces,known);this.language=language;}
@@ -190,13 +195,14 @@ public final class WatchfaceManager {
         else if(listener!=null)listener.onPreparedDeletion(face,p.epoch);
     }
     public void authenticated(long epoch){connection.execute(()->{
-        if(epoch!=connection.epoch())return;
+        if(epoch!=connection.epoch()||!connection.watchfacesReady())return;
         if(active!=null){if(active.epoch==epoch)return;retire(active,"CONNECTION_REPLACED");}
         preparationFailed(preDelete,"DELETE_CONNECTION_CHANGED",false);
-        cancelNames();summaryOwner=null;shownReplacementRequest=null;shownDeletionRequest=null;shownActivationRequest=null;reconnectEpoch=-1;latest=Collections.emptyList();names.clear();listAt=0;listEpoch=epoch;query=null;preDelete=null;busy=false;refreshActor();
+        cancelNames();summaryOwner=null;shownReplacementRequest=null;shownDeletionRequest=null;shownActivationRequest=null;reconnectEpoch=-1;latest=Collections.emptyList();names.clear();listAt=0;listEpoch=epoch;query=null;preDelete=null;busy=false;classicParametersPendingEpoch=-1;refreshActor();
     });}
     public void closed(long closedEpoch,String reason){connection.execute(()->{
         if(namesRun!=null&&namesRun.epoch==closedEpoch)cancelNames();
+        if(classicParametersPendingEpoch==closedEpoch)classicParametersPendingEpoch=-1;
         if(query!=null&&query.epoch==closedEpoch)query=null;
         if(preDelete!=null&&preDelete.epoch==closedEpoch)preparationFailed(preDelete,"DELETE_CONNECTION_CHANGED",false);
         if(listEpoch==closedEpoch)listAt=0;
@@ -210,23 +216,35 @@ public final class WatchfaceManager {
         old.finished=SystemClock.elapsedRealtime();if(active==old){active=null;busy=false;}if(last==old)show(old);
         log.record("OLD_OPERATION_RETIRED","epoch_bound=true reason="+reason+" no_new_connection_failure=true");
     }
-    public void refresh(){connection.post(()->{if(busy())error("WATCHFACE_OPERATION_BUSY");else if(reconnectRequired(connection.epoch()))error("RECONNECT_AFTER_UNCERTAIN_FILE_RESULT");else refreshActor();});}
+    public void refresh(){refresh(connection.epoch());}
+    public void refresh(long expectedEpoch){connection.post(()->{
+        if(expectedEpoch!=connection.epoch())return;
+        if(busy())error("WATCHFACE_OPERATION_BUSY");else if(reconnectRequired(expectedEpoch))error("RECONNECT_AFTER_UNCERTAIN_FILE_RESULT");else refreshActor();
+    });}
     private void refreshActor(){try{
-        if(!connection.ready())throw new Core.Fault("CONNECT_AND_AUTHENTICATE_FIRST");
+        if(!connection.watchfacesReady())throw new Core.Fault("CONNECT_AND_AUTHENTICATE_FIRST");
         if(listener!=null){listener.onError("");if(precheckFailure){shownReplacementRequest=null;shownDeletionRequest=null;shownActivationRequest=null;listener.onOperation("","","",null,false,false);}}
         if(query!=null){log.record("REFRESH_MERGED","pending_query=true rows_retained=true");return;}
         // 刷新先使操作资格失效，保留已显示的列表和名称，直到收到完整的新列表。
         precheckFailure=false;listAt=0;
         // 屏幕/能力信息每个连接批次只读取一次，刷新表盘不重复探测设备参数。
-        if(parametersRequestedEpoch != connection.epoch()) {
-            parametersRequestedEpoch = connection.epoch();
-            connection.sendControl(0x27,1,Wire.params());
+        final long own=connection.epoch();
+        if(parametersRequestedEpoch!=own){
+            parametersRequestedEpoch=own;
+            if(!connection.classicWatchfaceSession())connection.sendControl(0x27,1,Wire.params());
+            else if(connection.capabilities().hasCommand(0x27,1)){
+                // Optional parameters must never gate the first classic list query.
+                try{
+                    connection.sendControl(0x27,1,Wire.params());classicParametersPendingEpoch=own;
+                    connection.delay(()->{if(classicParametersPendingEpoch==own)classicParametersPendingEpoch=-1;},15000);
+                }catch(IOException e){log.record("WATCHFACE_PARAMETERS_UNAVAILABLE","code="+Core.code(e));}
+            }
         }
         requestList(null);
     }catch(IOException e){publishFaces();error(Core.code(e));}}
     private void publishFaces(){
         long own=connection.epoch(),age=SystemClock.elapsedRealtime()-listAt;
-        boolean fresh=listAt!=0&&listEpoch==own&&age>=0&&age<=REPLACEMENT_LIST_AGE&&query==null&&connection.ready()&&!reconnectRequired(own);
+        boolean fresh=listAt!=0&&listEpoch==own&&age>=0&&age<=REPLACEMENT_LIST_AGE&&query==null&&connection.watchfacesReady()&&!reconnectRequired(own);
         observation=new ListObservation(listAt,listEpoch,fresh);
         if(listener!=null){
             listener.onRefreshing(query!=null&&query.epoch==own,own);
@@ -273,7 +291,7 @@ public final class WatchfaceManager {
     }
     /** activation=true 只供 beginActivation；覆盖、删除与删除前检仍使用 eligible。 */
     private void validate(TlvView.Face face,long epoch,long maxAge,boolean strictObservation,boolean activation)throws IOException{
-        if(!connection.ready()||connection.epoch()!=epoch)throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
+        if(!connection.watchfacesReady()||connection.epoch()!=epoch)throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
         if(reconnectRequired(epoch))throw new Core.Fault("RECONNECT_AFTER_UNCERTAIN_FILE_RESULT");
         if(!(activation?FacePolicy.canActivate(face):FacePolicy.eligible(face)))throw new Core.Fault(activation?"SELECT_EXISTING_ACTIVATABLE_FACE":"SELECT_EXISTING_ORDINARY_FACE");
         long age=SystemClock.elapsedRealtime()-listAt;
@@ -296,11 +314,11 @@ public final class WatchfaceManager {
             if(request.interruptRequested.get()){replacementRequestFinished(request,"CANCELLED","USER_CANCELLED_BEFORE_SEND");return;}
             if(busy()){replacementRequestFinished(request,"PRECHECK_FAILED","WATCHFACE_OPERATION_BUSY");return;}
             if(reconnectRequired(connection.epoch())){replacementRequestFinished(request,"PRECHECK_FAILED","RECONNECT_AFTER_UNCERTAIN_FILE_RESULT");return;}
-            log.record("REPLACE_CONFIRM_ACCEPTED","id="+(face==null?"absent":Core.clean(face.id))+" baseline="+(face==null?"absent":Core.clean(face.version))+" version="+Core.clean(version)+" list_age_ms="+(SystemClock.elapsedRealtime()-listAt)+" replacement_limit_ms="+REPLACEMENT_LIST_AGE);
             try{
                 if(face==null||request.identity.epoch!=epoch||!Objects.equals(request.identity.id,face.id)||!Objects.equals(request.identity.version,version))throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
                 validate(face,epoch,REPLACEMENT_LIST_AGE,false);
                 if(!Objects.equals(version,VersionPolicy.next(face.id,face.version,latest)))throw new Core.Fault("VERSION_CHANGED");
+                log.record("REPLACE_CONFIRM_ACCEPTED","id="+face.id+" baseline="+face.version+" version="+version+" list_age_ms="+(SystemClock.elapsedRealtime()-listAt)+" replacement_limit_ms="+REPLACEMENT_LIST_AGE);
                 // 确认前已在文件线程校验并冻结，串行连接执行器不重复计算全文件摘要。
                 if(source==null||source.mode!=HwtSource.Mode.BIN||source.source==null||!source.source.matchesPayload(source)||source.file==null||!source.file.isFile()||source.file.length()!=source.size)throw new Core.Fault("PAYLOAD_SNAPSHOT_UNAVAILABLE");
                 if(request.interruptRequested.get()){replacementRequestFinished(request,"CANCELLED","USER_CANCELLED_BEFORE_SEND");return;}
@@ -325,7 +343,7 @@ public final class WatchfaceManager {
             if(reconnectRequired(connection.epoch())){replacementRequestFinished(request,"PRECHECK_FAILED","RECONNECT_AFTER_UNCERTAIN_FILE_RESULT");return;}
             try{
                 ReplacementIdentity identity=request.identity;
-                if(identity.epoch!=epoch||epoch!=connection.epoch()||!connection.ready())throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
+                if(identity.epoch!=epoch||epoch!=connection.epoch()||!connection.watchfacesReady())throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
                 long listAge=SystemClock.elapsedRealtime()-listAt;
                 if(listAt==0||listEpoch!=epoch||listAge<0||listAge>REPLACEMENT_LIST_AGE||query!=null)throw new Core.Fault("FRESH_DEVICE_LIST_REQUIRED");
                 if(!identity.id.matches("[0-9]{9}")||!"1.0.0".equals(identity.version))throw new Core.Fault("DIRECT_HWT_FILENAME_CONTRACT_INVALID");
@@ -363,7 +381,7 @@ public final class WatchfaceManager {
     private void prepareDeletion(PreDelete p){connection.post(()->{
         if(busy()||query!=null){preparationFailed(p,"WAIT_FOR_CURRENT_OPERATION_OR_QUERY",p.callback==null);return;}
         try{
-            if(!connection.ready()||connection.epoch()!=p.epoch)throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
+            if(!connection.watchfacesReady()||connection.epoch()!=p.epoch)throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
             if(reconnectRequired(p.epoch))throw new Core.Fault("RECONNECT_AFTER_UNCERTAIN_FILE_RESULT");
             if(p.callback!=null)validate(p.requested,p.epoch,REPLACEMENT_LIST_AGE,true);
             preDelete=p;listAt=0;requestList(null);
@@ -406,9 +424,11 @@ public final class WatchfaceManager {
                 ActivationIdentity identity=request.identity;
                 if(face==null||identity.epoch!=epoch||!Objects.equals(identity.id,face.id)||!Objects.equals(identity.version,face.version))throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
                 validate(face,epoch,REPLACEMENT_LIST_AGE,true,true);
+                if(face.extendedIdBytes>0&&connection.classicWatchfaceSession())throw new Core.Fault("SELECT_EXISTING_ACTIVATABLE_FACE");
+                byte[] command=Wire.activation(face);
                 Activate a=new Activate(face,epoch,request);start(a);
-                log.record("ACTIVATE_SEND_OPERATION","id="+a.id+" version="+a.version+" op=1 original_version=true file_budget=0");
-                connection.sendControl(0x27,3,Wire.operation(a.id,a.version));show(a);timer(a);
+                log.record("ACTIVATE_SEND_OPERATION","id="+a.diagnosticId()+" version="+a.version+" extended_id_bytes="+a.state.extendedIdBytes+" op=1 original_version=true file_budget=0");
+                connection.sendControl(0x27,3,command);show(a);timer(a);
             }catch(Exception e){
                 String code=e instanceof SecurityException?"BLUETOOTH_PERMISSION_REQUIRED":Core.code(e);
                 Op op=active;if(op instanceof Activate&&((Activate)op).request==request)failActive(code,null);else activationRequestFinished(request,code);
@@ -425,38 +445,96 @@ public final class WatchfaceManager {
         if(listener!=null){if(op instanceof Replace)listener.onReplacementError(((Replace)op).request.identity,"");else if(op instanceof Delete)listener.onDeletionError(((Delete)op).request.identity,"");else listener.onActivationError(((Activate)op).request.identity,"");}
         if(op instanceof Activate){activationHistory.addFirst((Activate)op);while(activationHistory.size()>4)activationHistory.removeLast();}
         else{history.addFirst(op);while(history.size()>4)history.removeLast();}
-        log.record(op instanceof Delete?"DELETE_START":op instanceof Activate?"ACTIVATE_START":"REPLACE_START","id="+op.id+" version="+op.version+" file_budget="+(op instanceof Replace?1:0)+" auth08_09_not_fabricated=true");
+        log.record(op instanceof Delete?"DELETE_START":op instanceof Activate?"ACTIVATE_START":"REPLACE_START","id="+op.diagnosticId()+" version="+op.version+" file_budget="+(op instanceof Replace?1:0)+" auth08_09_not_fabricated=true");
     }
     private void requestList(Op op)throws IOException{
         if(op!=null&&op.epoch!=connection.epoch())throw new Core.Fault("OPERATION_EPOCH_CHANGED");
         if(query!=null){log.record("LIST_QUERY_MERGED","pending_generation="+query.generation);return;}
         if(op!=null&&++op.listQueries>POST_QUERY_BUDGET){
-            log.record("LIST_QUERY_BUDGET_EXHAUSTED","id="+op.id+" version="+op.version+" query_budget="+POST_QUERY_BUDGET+" no_more_query=true");
+            log.record("LIST_QUERY_BUDGET_EXHAUSTED","id="+op.diagnosticId()+" version="+op.version+" query_budget="+POST_QUERY_BUDGET+" no_more_query=true");
             if(op instanceof Delete)throw new Core.Fault("DELETE_LIST_QUERY_BUDGET_EXHAUSTED");
             if(op instanceof Activate)throw new Core.Fault("ACTIVATION_LIST_QUERY_BUDGET_EXHAUSTED");
             return; // 等待既有的后置或总超时，不自行推断最终结果。
         }
+        // Stock Gadgetbridge BR sends tag06=3; Health uses 1/3 in production. Keep the modern mode unchanged.
+        int mode=connection.classicWatchfaceSession()?3:2;
         Query q=new Query(++serial,connection.epoch(),op,op==null?preDelete:null);query=q;publishFaces();
-        try{connection.sendControl(0x27,2,Wire.list(2));}catch(IOException e){if(query==q)query=null;listAt=0;publishFaces();throw e;}
-        log.record("LIST_QUERY","serial="+q.serial+" generation="+q.generation+" local_not_wire_nonce=true");
+        try{connection.sendControl(0x27,2,Wire.list(mode));}catch(IOException e){if(query==q)query=null;listAt=0;publishFaces();throw e;}
+        log.record("LIST_QUERY","serial="+q.serial+" generation="+q.generation+" server_mode="+mode+" local_not_wire_nonce=true");
         connection.delay(()->{if(query==q&&q.epoch==connection.epoch()){
+            if(connection.classicWatchfaceSession()){rejectListObservation(q,"LIST_QUERY_TIMEOUT_RECONNECT",true);return;}
             query=null;listAt=0;if(active==op&&op!=null)failActive("LIST_QUERY_TIMEOUT",null);
             else{preparationFailed(q.preparation,"LIST_QUERY_TIMEOUT_RECONNECT",false);error("LIST_QUERY_TIMEOUT_RECONNECT");connection.protocolFailure("LIST_QUERY_TIMEOUT");}publishFaces();
         }},15000);
     }
+    private void rejectListObservation(Query q,String code,boolean ambiguous){
+        if(query!=q||q.epoch!=connection.epoch())return;
+        query=null;listAt=0;
+        if(q.op!=null){if(active==q.op)failActive(code,null);return;}
+        // No on-wire nonce: a late 27/02 could be misread as the next query's reply.
+        // Keep device information available, but retire this epoch for business if the reply was ambiguous.
+        if(ambiguous){reconnectEpoch=q.epoch;cancelNames();}
+        preparationFailed(q.preparation,code,false);publishFaces();error(code);
+    }
+    /** Called on the protocol actor, before parsing a packet on an authenticated classic link. */
+    public boolean expectsClassicPacket(long epoch,int service,int command){
+        if(epoch!=connection.epoch()||!connection.classicWatchfaceSession()||reconnectRequired(epoch))return false;
+        Op op=active;
+        if(op!=null&&op.epoch!=epoch)return false;
+        if(service==0x27){
+            switch(command){
+                case 1:return classicParametersPendingEpoch==epoch;
+                case 2:return query!=null&&query.epoch==epoch&&query.op==op;
+                case 3:
+                    if(op instanceof Delete)return ((Delete)op).state.phase==DeletionState.Phase.WAIT_DEVICE||
+                            !((Delete)op).state.operationObserved;
+                    if(op instanceof Activate)return ((Activate)op).state.phase==ActivationState.Phase.WAIT_OPERATION;
+                    if(!(op instanceof Replace))return false;
+                    Replace r=(Replace)op;
+                    return r.direct()?r.directState.phase==DirectInstallState.Phase.WAIT_POST:
+                            r.state.phase==ReplacementState.Phase.WAIT_OPERATION||r.state.phase==ReplacementState.Phase.WAIT_POST;
+                case 5:
+                    if(!(op instanceof Replace))return op!=null;
+                    Replace transfer=(Replace)op;
+                    return transfer.file!=null&&(transfer.fileResultSeen||transfer.file.bytesSentOrPrepared()>0);
+                case 6:return namesRun!=null&&namesRun.epoch==epoch&&namesRun.sourceFaces==latest&&namesRun.state.current()!=null;
+                default:return false;
+            }
+        }
+        if(service!=FileTransfer.SERVICE||!(op instanceof Replace))return false;
+        FileTransfer file=((Replace)op).file;
+        return file!=null&&file.expectsClassicReply(command);
+    }
+    /** Bad classic business data is not a negotiation event; never try different framing in response. */
+    public void classicReplyRejected(long epoch,int service,int command,String code){
+        if(!expectsClassicPacket(epoch,service,command))return;
+        if(service==0x27){
+            if(command==1){classicParametersPendingEpoch=-1;return;}
+            if(command==6){NamesRun run=namesRun;run.state.failCurrent();advanceNames(run);return;}
+            if(command==2){rejectListObservation(query,code,true);return;}
+        }
+        if(service==FileTransfer.SERVICE&&command==8)return; // An unreadable error notification has no file identity.
+        failActive(code,null);
+    }
     public void packet(long epoch,int service,int command,byte[] body,boolean encrypted){
-        if(epoch!=connection.epoch()||!connection.ready())return;Op op=active;if(op!=null&&op.epoch!=epoch)return;boolean owned=false;List<TlvView.Part> observedFields=null;String fileStage=null;
+        if(epoch!=connection.epoch()||!connection.watchfacesReady())return;Op op=active;if(op!=null&&op.epoch!=epoch)return;
+        boolean classic=connection.classicWatchfaceSession();if(classic&&(encrypted||!expectsClassicPacket(epoch,service,command)))return;
+        boolean owned=false;List<TlvView.Part> observedFields=null;String fileStage=null;
         try{
             if(service==0x28){
                 if(!(op instanceof Replace)||command<2||command>8)return;Replace r=(Replace)op;if(r.file==null)return;
                 if(command==6&&!r.direct()){log.record("RAW_FILE_DATA_OBSERVED","bytes="+body.length+" no_ack_or_completion_inference=true");return;}owned=true;fileStage=r.file.stateLabel();
                 if(command==2)log.record("FILE_INFO_RESPONSE","stage="+fileStage+" bytes="+(body==null?0:body.length)+" "+r.file.infoReplyObservation(body));
-                for(FileTransfer.Outgoing out:r.file.onPacket(command,body,true))connection.sendFile(out.command,out.body(),out.encrypt);
+                List<FileTransfer.Outgoing> outgoing=classic?r.file.onClassicPacket(command,body):r.file.onPacket(command,body,true);
+                for(FileTransfer.Outgoing out:outgoing)connection.sendFile(out.command,out.body(),out.encrypt);
                 if(command==2&&r.direct()&&r.file.existingResource()){
                     log.record("DIRECT_METADATA_EXISTS","skip_data_upload=true reference=wrist_native one_post_only=true");
                     startConfirmationWait(r);actDirect(r,r.directState.existingResource());
                 }
-                if(command==3){List<TlvView.Part> hashFields=TlvView.decode(body);log.record("FILE_HASH_REQUEST","file_id="+r.file.fileId()+" check_mode="+(r.direct()?"observed_not_gated":Wire.number(hashFields,2))+" full_hash_for_wrist_direct="+r.direct());}
+                if(command==3&&(!classic||!outgoing.isEmpty())){
+                    boolean wristHash=r.direct()&&!classic;List<TlvView.Part> hashFields=TlvView.decode(body);
+                    log.record("FILE_HASH_REQUEST","file_id="+r.file.fileId()+" check_mode="+(wristHash?"observed_not_gated":Wire.number(hashFields,2))+" full_hash_for_wrist_direct="+wristHash);
+                }
                 if(command==7&&r.file.resultObserved()){
                     r.fileResultSeen=true;
                     Integer raw=r.file.peerResultRaw();String failure=r.file.completionFailure();
@@ -467,28 +545,60 @@ public final class WatchfaceManager {
                     }else if(raw!=null&&raw==0){r.state.nativeResult(0);}
                     else if(failure!=null)throw new Core.Fault(failure);
                     else if(raw!=null){startConfirmationWait(r);r.state.nativeResult(raw);}
+                    if(classic&&r.file.peerComplete()&&r.classicEarlyReportTwo){
+                        r.classicEarlyReportTwo=false;
+                        if(r.direct())actDirect(r,r.directState.report(2,r.classicEarlyReportError));
+                        else actReplace(r,r.state.report(2,r.classicEarlyReportError));
+                    }
                 }
                 show(r);finish(r);return;
             }
             if(service!=0x27||(command!=1&&command!=2&&command!=3&&command!=5&&command!=6))return;
+            if(extendedActivation(op)&&!encrypted&&(command==2||command==3||command==5)){
+                log.record("ACTIVATE_EXTENDED_REPLY_IGNORED","command="+command+" encrypted=false owned=false");return;
+            }
             if(command==2)owned=query!=null&&query.epoch==epoch&&query.op==op&&op!=null;
             List<TlvView.Part> fields=TlvView.decode(body);observedFields=fields;
-            if(command==1){Long w=Wire.number(fields,2),h=Wire.number(fields,3),cap=Wire.number(fields,0x11);if(listener!=null)listener.onParameters(w==null?null:w.intValue(),h==null?null:h.intValue(),cap);return;}
+            if(command==1){
+                if(classic){
+                    classicParametersPendingEpoch=-1;
+                    Long status=Wire.number(fields,0x7f);
+                    if(status!=null&&status!=0&&status!=100000)return;
+                }
+                Long w=Wire.number(fields,2),h=Wire.number(fields,3),cap=Wire.number(fields,0x11);
+                if(listener!=null)listener.onParameters(w==null?null:w.intValue(),h==null?null:h.intValue(),cap);return;
+            }
             if(command==2){
                 Query pendingQuery=query;
                 log.record("LIST_RESPONSE_OBSERVED","bytes="+(body==null?0:body.length)+" tags="+TlvView.tags(fields)+
                         " owned_query="+(pendingQuery!=null&&pendingQuery.epoch==epoch));
-                handleList(fields,epoch);return;
+                handleList(fields,epoch,encrypted);return;
             }
             if(command==6){handleNames(WireNames.parseResponse(fields),epoch,body.length);return;}
-            String id=Wire.text(fields,1),version=Wire.text(fields,2);owned=op!=null&&op.matches(id,version);
-            boolean directReply=op instanceof Replace&&((Replace)op).direct();
-            if(directReply&&command==3&&((Replace)op).directState.postIssued&&(id==null||id.equals(op.id))&&(version==null||version.equals(op.version)))owned=true;
-            Long error=directReply?wristOperationError(fields):Wire.number(fields,0x7f);
-            Long value=directReply?(command==3?directNeedObservation(fields):wristReportType(fields)):Wire.number(fields,command==3?4:3);
+            TlvView.Part idField=Wire.unique(fields,1);
+            boolean longEcho=!classic&&Wire.overlongText(idField);
+            Activate exact=longEcho&&encrypted?extendedActivationEcho(idField,fields,epoch):null;
+            if((longEcho&&exact==null)||(!longEcho&&extendedActivation(op))){
+                log.record("ACTIVATE_EXTENDED_REPLY_IGNORED","command="+command+" encrypted="+encrypted+
+                        " owned=false exact_echo=false tags="+TlvView.tags(fields));return;
+            }
+            String id=exact==null?Wire.text(fields,1):exact.id,version=exact==null?Wire.text(fields,2):exact.version;
+            owned=exact==null?op!=null&&op.matches(id,version):op==exact;
+            boolean directReply=op instanceof Replace&&((Replace)op).direct(), wristReply=directReply&&!classic;
+            if(wristReply&&command==3&&((Replace)op).directState.postIssued&&(id==null||id.equals(op.id))&&(version==null||version.equals(op.version)))owned=true;
+            if(classic&&!owned)return; // A late/foreign report cannot trigger an ACK on classic BR.
+            Long error=wristReply?wristOperationError(fields):Wire.number(fields,0x7f);
+            Long value=wristReply?(command==3?directNeedObservation(fields):wristReportType(fields)):Wire.number(fields,command==3?4:3);
             if(!owned){late(id,version,command,error,value,fields,epoch);return;}
-            if(command==5&&!directReply&&value!=null&&value>Integer.MAX_VALUE)throw new Core.Fault("REPORT_VALUE_OVERFLOW");
-            if(command==5&&(directReply||error==null||error==100000))connection.sendControl(0x27,5,concat(Core.tlv(1,id.getBytes(java.nio.charset.StandardCharsets.UTF_8)),Core.tlv(2,version.getBytes(java.nio.charset.StandardCharsets.UTF_8)),Core.tlv(0x7f,num(100000,4))));
+            if(command==5&&!wristReply&&value!=null&&value>Integer.MAX_VALUE)throw new Core.Fault("REPORT_VALUE_OVERFLOW");
+            if(classic){
+                if(command==3){
+                    Long echo=Wire.number(fields,3);
+                    if(echo!=null&&echo!=(op instanceof Delete?2L:1L))return;
+                }else if(!classicReportType(op,value))return;
+            }
+            if(command==5&&(wristReply||error==null||error==100000)&&(exact==null||value!=null&&value==1))connection.sendControl(0x27,5,concat(Core.tlv(1,id.getBytes(java.nio.charset.StandardCharsets.UTF_8)),Core.tlv(2,version.getBytes(java.nio.charset.StandardCharsets.UTF_8)),Core.tlv(0x7f,num(100000,4))));
+            if(classic&&command==5&&op instanceof Replace&&handleClassicTransferReport((Replace)op,value,error))return;
             if(op instanceof Replace){
                 Replace r=(Replace)op;
                 if(r.direct()){
@@ -516,12 +626,25 @@ public final class WatchfaceManager {
                 Activate a=(Activate)op;ActivationState.Action action;
                 if(command==3)action=a.state.operation(error,value,Wire.number(fields,3));
                 else action=a.state.report(value==null?null:value.intValue(),error);
-                log.record(command==3?"ACTIVATE_RESPONSE":"ACTIVATE_REPORT","id="+a.id+" version="+a.version+" error="+error+" value="+value+" "+a.state.summary());
-                if(action==ActivationState.Action.QUERY){if(a.acceptedAt<0)a.acceptedAt=SystemClock.elapsedRealtime();requestList(a);}
+                log.record(command==3?"ACTIVATE_RESPONSE":"ACTIVATE_REPORT","error="+error+" value="+value+" "+a.state.summary());
+                if(action==ActivationState.Action.QUERY){
+                    if(a.acceptedAt<0)a.acceptedAt=SystemClock.elapsedRealtime();
+                    if(extendedActivation(a)){
+                        // Do not let a list coalesced with the activation response satisfy the new query.
+                        connection.post(()->{
+                            if(active!=a||a.epoch!=connection.epoch())return;
+                            try{requestList(a);}catch(IOException e){failActive(Core.code(e),null);}
+                        });
+                    }else requestList(a);
+                }
                 show(a);finish(a);
             }
         }catch(IOException e){
             if(service==0x28)log.record("FILE_TRANSFER_ERROR","command="+command+" stage="+fileStage+" code="+Core.code(e)+" bytes="+(body==null?0:body.length)+" owned="+owned+" no_retry=true");
+            if(classic&&service==0x27&&command==2&&query!=null&&query.epoch==epoch){
+                String code=Core.code(e);rejectListObservation(query,code,!"DEVICE_LIST_ERROR".equals(code));return;
+            }
+            if(classic&&service==0x27&&command==1){log.record("WATCHFACE_PARAMETERS_UNAVAILABLE","code="+Core.code(e));return;}
             if(service==0x27&&command==6){
                 // 名称仅用于显示；格式/设备错误不清列表、不终止当前操作，也不冒充替换失败。
                 log.record("NAMES_UNAVAILABLE","code="+Core.code(e)+" bytes="+(body==null?0:body.length)+" tags="+(observedFields==null?"unparsed":TlvView.tags(observedFields)));
@@ -533,21 +656,61 @@ public final class WatchfaceManager {
             }
         }
     }
-    private void handleList(List<TlvView.Part> fields,long epoch)throws IOException{
+    // Only use the long echo when both fields match a key already owned by an activation in this epoch.
+    private Activate extendedActivationEcho(TlvView.Part id,List<TlvView.Part> fields,long epoch)throws IOException{
+        TlvView.Part version=Wire.unique(fields,2);if(version==null)return null;
+        long now=SystemClock.elapsedRealtime();
+        for(Activate a:activationHistory)if(extendedActivation(a)&&a.epoch==epoch&&
+                (a==active||(a.finished!=0&&now-a.finished<POST_TIMEOUT))&&
+                Arrays.equals(id.value,a.id.getBytes(java.nio.charset.StandardCharsets.US_ASCII))&&
+                Arrays.equals(version.value,a.version.getBytes(java.nio.charset.StandardCharsets.US_ASCII)))return a;
+        return null;
+    }
+    private static boolean classicReportType(Op op,Long type){
+        if(type==null)return false;
+        if(op instanceof Delete)return type==3;
+        if(op instanceof Activate)return type==1||type==3;
+        return type==2||type==3||op instanceof Replace&&((Replace)op).direct()&&type==1;
+    }
+    private boolean handleClassicTransferReport(Replace r,long value,Long error){
+        if(error!=null&&error!=0&&error!=100000){failActive("WATCH_REPORT_ERROR",error);return true;}
+        if(value==3){failActive("WATCH_REPORT_FAILURE",null);return true;}
+        if(!r.fileResultSeen){
+            // A matching report can arrive ahead of 28/07. ACK it, but do not send post apply before file success.
+            if(value==2&&!r.classicEarlyReportTwo){r.classicEarlyReportTwo=true;r.classicEarlyReportError=error;}
+            return true;
+        }
+        return false;
+    }
+    private void handleList(List<TlvView.Part> fields,long epoch,boolean encrypted)throws IOException{
         Query q=query;if(q==null||q.epoch!=epoch)return;Long err=Wire.number(fields,0x7f);
         if(err!=null&&err!=0&&err!=100000)throw new Core.Fault("DEVICE_LIST_ERROR");
-        Wire.FaceListObservation parsed=Wire.observeFaces(fields);List<TlvView.Face> faces=parsed.faces;
-        cancelNames();query=null;latest=faces;listAt=SystemClock.elapsedRealtime();listEpoch=epoch;
-        Set<String> listedKeys=new HashSet<>();for(TlvView.Face f:faces)listedKeys.add(f.id+"_"+f.version);
+        boolean classic=connection.classicWatchfaceSession();
+        Wire.FaceListObservation parsed=classic?Wire.observeClassicFaces(fields):Wire.observeFaces(fields,encrypted);
+        List<TlvView.Face> faces=parsed.faces;
+        cancelNames();latest=faces;listEpoch=epoch;
+        Set<String> listedKeys=new HashSet<>();for(TlvView.Face f:faces)if(f.extendedIdBytes==0)listedKeys.add(f.id+"_"+f.version);
         names.keySet().retainAll(listedKeys);
+        for(Wire.IncompleteFace entry:parsed.incompleteEntries)log.record("LIST_ENTRY_INCOMPLETE",entry.summary()+" excluded_from_targets=true no_guessed_key=true");
+        boolean overlong=parsed.hasOverlongText();
+        if(overlong||(!parsed.complete()&&(classic||parsed.extendedIdRows>0))){
+            // 被隔离的异常身份不能用来判断 ID 未占用、目标不存在或写入已成功。
+            log.record("LIST_INCOMPLETE","valid_entries="+faces.size()+" incomplete_entries="+parsed.incompleteEntries.size()+
+                    " unknown_entries="+parsed.unknownEntries+" extended_id_rows="+parsed.extendedIdRows+" display_only=true overlong_text="+overlong);
+            String code=overlong?"WIRE_FACE_LIST_OVERLONG_TEXT":classic?"WIRE_CLASSIC_LIST_INCOMPLETE":"WIRE_FACE_LIST_INCOMPLETE_READ_ONLY";
+            rejectListObservation(q,code,false);
+            return;
+        }
+        query=null;listAt=SystemClock.elapsedRealtime();
         publishFaces();expireObservation(faces,listAt,epoch);
         log.record("RESOURCE_LIST","entries="+faces.size()+" serial="+q.serial+" generation="+q.generation+
-                " complete="+parsed.complete()+" incomplete_entries="+parsed.incompleteEntries.size());
-        for(TlvView.Face f:faces)log.record("LIST_ENTRY","id="+f.id+" version="+f.version+" type="+f.type+" expand="+f.expandType);
+                " complete="+parsed.complete()+" incomplete_entries="+parsed.incompleteEntries.size()+" extended_id_rows="+parsed.extendedIdRows);
+        for(TlvView.Face f:faces){
+            if(f.extendedIdBytes!=0)log.record("LIST_ENTRY_EXTENDED_ID","id_bytes="+f.extendedIdBytes+" type="+f.type+" current="+FacePolicy.current(f)+" activation_only=true exact_id_preserved=true id_not_logged=true");
+            else log.record("LIST_ENTRY","id="+f.id+" version="+f.version+" type="+f.type+" expand="+f.expandType);
+        }
         if(!parsed.complete()){
-            // 官方两条客户端路径都容忍单条缺字段：腕连跳过空 ID、缺版本按 ID 索引；Health 逐标签赋值不设必需门。
-            // 因此缺失行只被排除在操作目标之外，不再让整包列表失效、也不再反复弹错误提示。
-            for(Wire.IncompleteFace entry:parsed.incompleteEntries)log.record("LIST_ENTRY_INCOMPLETE",entry.summary()+" excluded_from_targets=true no_guessed_key=true");
+            // 维持现代连接对仅缺少字段的既有兼容行为。
             log.record("LIST_INCOMPLETE","valid_entries="+faces.size()+" incomplete_entries="+parsed.incompleteEntries.size()+
                     " known_rows_usable=true isolated_entries_never_targets=true connection_preserved=true");
         }
@@ -592,14 +755,14 @@ public final class WatchfaceManager {
     }
     private void cancelNames(){NamesRun run=namesRun;namesRun=null;if(run!=null)run.state.cancel();}
     private void requestNames(){try{
-        if(latest.isEmpty()||!connection.ready()||!connection.capabilities().hasCommand(0x27,6))return;
+        if(latest.isEmpty()||!connection.watchfacesReady()||!connection.capabilities().hasCommand(0x27,6))return;
         if(namesRun==null||namesRun.epoch!=connection.epoch()||namesRun.sourceFaces!=latest){
             cancelNames();namesRun=new NamesRun(connection.epoch(),latest,names.keySet(),"zh".equals(Locale.getDefault().getLanguage())?2:1);
         }
         advanceNames(namesRun);
     }catch(IOException e){log.record("NAMES_UNAVAILABLE","code="+Core.code(e));}}
     private void advanceNames(NamesRun run){
-        if(run==null||namesRun!=run||run.epoch!=connection.epoch()||run.sourceFaces!=latest||!connection.ready()||busy()||query!=null)return;
+        if(run==null||namesRun!=run||run.epoch!=connection.epoch()||run.sourceFaces!=latest||!connection.watchfacesReady()||busy()||query!=null)return;
         NameQueryState.Batch batch=run.state.next(SystemClock.elapsedRealtime());if(batch==null)return;
         try{
             connection.sendControl(0x27,6,WireNames.request(batch.faces,run.language));
@@ -685,7 +848,8 @@ public final class WatchfaceManager {
         show(op);op.finished=SystemClock.elapsedRealtime();active=null;busy=false;query=null;
         if(op instanceof Replace&&((Replace)op).file!=null)try{((Replace)op).file.close();}catch(Exception ignored){}
         boolean ok=op instanceof Replace?(((Replace)op).direct()?((Replace)op).directState.phase==DirectInstallState.Phase.COMPLETED:(((Replace)op).state.phase==ReplacementState.Phase.LISTED||((Replace)op).state.phase==ReplacementState.Phase.NO_TRANSFER)):op instanceof Delete?((Delete)op).state.phase==DeletionState.Phase.DELETED:((Activate)op).state.phase==ActivationState.Phase.ACTIVATED;
-        log.record(op instanceof Replace?"REPLACE_SUMMARY":op instanceof Delete?"DELETE_SUMMARY":"ACTIVATE_SUMMARY","id="+op.id+" version="+op.version+" reliable_protocol_end="+ok+" visual_application_unverified=true"+(op instanceof Replace?" "+(((Replace)op).direct()?((Replace)op).directState.summary():((Replace)op).state.summary()):""));
+        String evidence=op instanceof Replace?(((Replace)op).direct()?((Replace)op).directState.summary():((Replace)op).state.summary()):op instanceof Activate?((Activate)op).state.summary():"";
+        log.record(op instanceof Replace?"REPLACE_SUMMARY":op instanceof Delete?"DELETE_SUMMARY":"ACTIVATE_SUMMARY","id="+op.diagnosticId()+" version="+op.version+" reliable_protocol_end="+ok+" visual_application_unverified=true "+evidence);
         Replace refused=op instanceof Replace?(Replace)op:null;
         long refusal=refused!=null&&refused.file!=null?refused.file.infoRefusal():0;
         if(!ok&&op.epoch==connection.epoch()){
@@ -746,7 +910,7 @@ public final class WatchfaceManager {
                 if(command==3){Long echo=Wire.number(fields,3);if(echo!=null&&echo!=1)continue;oldActivation.state.operation(error,value,echo);}
                 else oldActivation.state.report(value==null?null:value.intValue(),error);
             }
-            log.record("LATE_ERROR","id="+id+" version="+version+" report_three="+reportThree+" no_retry_no_ack_no_stop=true");
+            log.record("LATE_ERROR","id="+old.diagnosticId()+" version="+version+" report_three="+reportThree+" no_retry_no_ack_no_stop=true");
             if(active==null&&last==old&&summaryOwner==owner(old)){
                 show(old);
                 if(old instanceof Replace&&((Replace)old).direct()){

@@ -23,10 +23,10 @@ import java.util.List;
  * 替换沿用Health/Unite已验证合同；DIRECT_INSTALL走腕连native合同。
  * 调用方负责操作入口、会话/任务归属、解密、CryptoSession.seal、帧封装、
  * 套接字写入和ACK派发与截止时间。准备字节不等于套接字写入或安装成功。
- * peerComplete在替换表示明确关联的raw1及本地完整性；在直装仅表示
- * 收到07并准备ACK、完成本地快照核验，raw只是观察，不是安装判值。
- * 直装接受metadata默认0/100000，已存在码转应用；03总回全SHA，03/04取得ID，
- * 06校验错误码，07不以raw判结果。替换03只check_mode3并支持suffix SHA。
+ * 普通 5A BR 与替换的 peerComplete 要求明确关联的 raw1 及本地完整性；这不是安装判值。
+ * 现代直装仍按腕连处理：metadata 默认 0，已存在码转应用；03 总回全 SHA，03/04 可取得 ID，
+ * 06 校验错误码，07 只观察 raw。普通 BR 不沿用这些默认值，使用已登记的文件 ID。
+ * 替换及普通 BR 的 03 只接 check_mode3 并支持 suffix SHA。
  * 文件归属、字段去重、阶段/范围/内存预算及冻结校验是本地额外防护，
  * 不是腕连必需合同或设备能力实测；不把数值推定为设备能力上限。
  * 此处不含 Android、源文件改写、重试计时器、授权或加密实现。
@@ -168,8 +168,8 @@ public final class FileTransfer implements Closeable {
     }
 
     /**
-     * 元数据只准备一次；调用方将其作为 28/02 按常规控制加密发送
-     * （seal=true），不受后续协商 no_encrypt 值影响。
+     * 元数据只准备一次；调用方将其作为 28/02 按本次已验证会话的控制帧策略发送，
+     * 不受后续分块协商 no_encrypt 值影响。
      */
     public synchronized byte[] metadataBody() throws IOException {
         requireOpen();
@@ -187,8 +187,21 @@ public final class FileTransfer implements Closeable {
         }
     }
 
+    /** A classic frame cannot touch a file task before the opcode's own request/transfer phase. */
+    public synchronized boolean expectsClassicReply(int command) {
+        boolean data = stage == Stage.TRANSFERRING || stage == Stage.WAIT_PEER_RESULT;
+        switch (command) {
+            case 2: return stage == Stage.WAIT_INFO;
+            case 3: case 4: case 8: return stage == Stage.WAIT_CONSULT || stage == Stage.WAIT_WINDOW || data;
+            case 5: return stage == Stage.WAIT_WINDOW || data;
+            // Ordinary Health 5A is a sender here; inbound raw 06 never acts as a data ACK.
+            case 7: return data;
+            default: return false;
+        }
+    }
+
     /**
-     * 接收已解码与解密的服务 0x28 数据体；此处不处理或生成服务字节、
+     * 接收已校验传输封装的服务 0x28 数据体；此处不处理或生成服务字节、
      * 命令字节、帧、CRC 或加密封装。
      * 有效的重复窗口是对端请求的重读，不是自动重试。
      * 明确关联且格式正确的 07 会先返回 ACK，再由调用方读取原始结果或失败信息；
@@ -197,6 +210,20 @@ public final class FileTransfer implements Closeable {
      */
     public synchronized List<Outgoing> onPacket(int command, byte[] body,
                                                 boolean transactionsCrypted) throws IOException {
+        return receive(command, body, transactionsCrypted, false);
+    }
+
+    /** Same file state machine on the ordinary secure BR route, with Health's explicit file identity. */
+    public synchronized List<Outgoing> onClassicPacket(int command, byte[] body) throws IOException {
+        if (!expectsClassicReply(command)) {
+            resultObserved = false;
+            return Collections.emptyList();
+        }
+        return receive(command, body, false, true);
+    }
+
+    private List<Outgoing> receive(int command, byte[] body, boolean transactionsCrypted, boolean classic)
+            throws IOException {
         resultObserved = false;
         if (!(command == 0x07 && stage == Stage.FAILED && resultAckAfterFailure)) requireOpen();
         try {
@@ -208,17 +235,24 @@ public final class FileTransfer implements Closeable {
             }
             packetRequests++;
             // 错误通知只有在证实归属后，才能终止本次传输。
-            if (command == 0x08) return deviceError(body);
+            if (command == 0x08) return deviceError(body, classic);
             checkBody(body);
+            if (command < 2 || command > 7 || (command == 6 && (!directInstall || classic))) {
+                return Collections.emptyList(); // Unknown commands/raw incoming chunks are not ACKs.
+            }
+            List<TlvView.Part> decoded = fields(body);
+            if (classic && command != 2) {
+                TlvView.Part id = Wire.unique(decoded, 1);
+                if (id == null || metadataByteNumber(id) != currentFileId) return Collections.emptyList();
+            }
             switch (command) {
-                case 0x02: return infoReply(fields(body));
-                case 0x03: return hashRequest(fields(body));
-                case 0x04: return consult(fields(body));
-                case 0x05: return window(fields(body), transactionsCrypted);
-                // Replacement keeps the previously verified Health/Unite dispatch contract.
-                case 0x06: return directInstall ? directChunkAck(fields(body)) : Collections.emptyList();
-                case 0x07: return result(fields(body));
-                default: return Collections.emptyList(); // 未知命令绝不视为 ACK 或完成。
+                case 0x02: return infoReply(decoded, classic);
+                case 0x03: return hashRequest(decoded, classic);
+                case 0x04: return consult(decoded, classic);
+                case 0x05: return window(decoded, transactionsCrypted, classic);
+                case 0x06: return directChunkAck(decoded);
+                case 0x07: return result(decoded, classic);
+                default: return Collections.emptyList();
             }
         } catch (IOException failure) {
             fail(failure);
@@ -226,8 +260,8 @@ public final class FileTransfer implements Closeable {
         }
     }
 
-    private List<Outgoing> infoReply(List<TlvView.Part> fields) throws IOException {
-        if (directInstall) {
+    private List<Outgoing> infoReply(List<TlvView.Part> fields, boolean classic) throws IOException {
+        if (directInstall && !classic) {
             TlvView.Part name = Wire.unique(fields, 1), type = Wire.unique(fields, 3);
             // Explicit foreign identity remains a local single-task ownership guard.
             if ((name != null && !Arrays.equals(name.value, filename)) ||
@@ -254,23 +288,25 @@ public final class FileTransfer implements Closeable {
         // 明确属于其他任务的回包，不得影响本任务或在此分配其 ID。
         if (!Arrays.equals(name.value, filename) || type != 1) return Collections.emptyList();
         requireStage(Stage.WAIT_INFO);
-        int assignedId = metadataByteNumber(required(fields, 0x04));
-        long code = fixedNumber(required(fields, 0x7f), 4);
-        // Health 为100000，腕连原metadata分支也接受明确0；不采用其缺失/短header默认0。
+        // A classic refusal can terminate the named registration without assigning an ID.
+        int assignedId = classic ? -1 : metadataByteNumber(required(fields, 0x04));
+        TlvView.Part header = required(fields, 0x7f);
+        long code = classic ? Core.number(header.value) : fixedNumber(header, 4);
+        // Health uses 100000; explicit 0 is also accepted, never a missing or empty header.
         if (code != SUCCESS && code != 0) {
             // 替换路线同样可能被设备以容量/数量拒绝；记录码供管理器区分终局拒绝与协议歧义。
             if (DeviceRefusal.known(code)) infoRefusal = code;
             throw new Core.Fault("FILE_TRANSFER_INFO_ERROR_" + code);
         }
         // Unite 将 ID 默认为 -1，Classic 默认为 0；两者都不能证明缺失的 04 表示 ID 0。
-        currentFileId = assignedId;
+        currentFileId = classic ? metadataByteNumber(required(fields, 0x04)) : assignedId;
         stage = Stage.WAIT_CONSULT;
         return Collections.emptyList();
     }
 
-    private List<Outgoing> hashRequest(List<TlvView.Part> fields) throws IOException {
+    private List<Outgoing> hashRequest(List<TlvView.Part> fields, boolean classic) throws IOException {
         requireRegistered();
-        if (directInstall) {
+        if (directInstall && !classic) {
             if (stage == Stage.PEER_COMPLETE || stage == Stage.RESULT_OBSERVED) return Collections.emptyList();
             TlvView.Part id = Wire.unique(fields, 1);
             currentFileId = id == null ? 0 : metadataByteNumber(id);
@@ -279,11 +315,11 @@ public final class FileTransfer implements Closeable {
             append(response, 1, new byte[]{(byte)currentFileId}); append(response, 3, sha256);
             return Collections.singletonList(new Outgoing(3, response.toByteArray(), true));
         }
-        if (!associatedId(fields)) return Collections.emptyList();
+        if (!classic && !associatedId(fields)) return Collections.emptyList();
         // 原生任务在协商及数据阶段保持存在，正常 07 完成后才清理。
         if (peerResultRaw != null || stage == Stage.PEER_COMPLETE || stage == Stage.RESULT_OBSERVED) return Collections.emptyList();
         TlvView.Part mode = Wire.unique(fields, 0x02);
-        int checkMode = mode == null ? 0 : byteNumber(mode);
+        int checkMode = mode == null ? 0 : fileByte(mode, classic);
         if (checkMode != 3) return Collections.emptyList();
         long position = hashPosition(Wire.unique(fields, 0x04));
         verifyFrozen();
@@ -298,12 +334,12 @@ public final class FileTransfer implements Closeable {
         return Collections.singletonList(new Outgoing(0x03, out.toByteArray(), true));
     }
 
-    private List<Outgoing> consult(List<TlvView.Part> fields) throws IOException {
+    private List<Outgoing> consult(List<TlvView.Part> fields, boolean classic) throws IOException {
         requireRegistered();
-        if (directInstall) {
+        if (directInstall && !classic) {
             TlvView.Part id = Wire.unique(fields, 1);
             currentFileId = id == null ? 0 : metadataByteNumber(id);
-        } else if (!associatedId(fields)) return Collections.emptyList();
+        } else if (!classic && !associatedId(fields)) return Collections.emptyList();
         // 原生协商映射在每次有效的同 ID 04 回包时替换参数，
         // 包括重传；原生实现没有 WAIT_CONSULT 或首次发送的阶段条件。
         // 原生 04/02 是 protocolVersion（默认空），仅设置，分块与加密处理不读取它；
@@ -314,7 +350,7 @@ public final class FileTransfer implements Closeable {
             throw new Core.Fault("FILE_TRANSFER_UNIT_SIZE_INVALID");
         }
         TlvView.Part rawNoEncrypt = Wire.unique(fields, 0x09);
-        int value = rawNoEncrypt == null ? 0 : byteNumber(rawNoEncrypt);
+        int value = rawNoEncrypt == null ? 0 : fileByte(rawNoEncrypt, classic);
         for (int tag : new int[] { 0x03, 0x04, 0x06, 0x07 }) {
             TlvView.Part observed = Wire.unique(fields, tag);
             if (observed != null) Core.number(observed.value);
@@ -329,15 +365,16 @@ public final class FileTransfer implements Closeable {
         return Collections.singletonList(reply);
     }
 
-    private List<Outgoing> window(List<TlvView.Part> fields, boolean transactionsCrypted)
+    private List<Outgoing> window(List<TlvView.Part> fields, boolean transactionsCrypted, boolean classic)
             throws IOException {
         requireRegistered();
-        if (!optionalAssociatedId(fields)) return Collections.emptyList();
+        if (!classic && !optionalAssociatedId(fields)) return Collections.emptyList();
         requireDataStage();
-        long offset = fixedNumber(required(fields, 0x02), 4);
-        long count = fixedNumber(required(fields, 0x03), 4);
-        // 数值字段是 32 位大端值；TLV 长度使用的变长整数不是这些数值的编码。
-        if (offset > size || count <= 0 || count > Core.MAX_CHUNK || count > size - offset
+        TlvView.Part offsetField = required(fields, 0x02), countField = required(fields, 0x03);
+        // Health reads complete BE values, not TLV varints. Keep the existing modern widths.
+        long offset = classic ? readBigEndian(offsetField, 8) : fixedNumber(offsetField, 4);
+        long count = classic ? Core.number(countField.value) : fixedNumber(countField, 4);
+        if (offset < 0 || offset > size || count <= 0 || count > Core.MAX_CHUNK || count > size - offset
                 || negotiatedUnit <= 0 || negotiatedUnit > Core.MAX_CHUNK
                 || (count + negotiatedUnit - 1L) / negotiatedUnit > 256L) {
             throw new Core.Fault("FILE_TRANSFER_WINDOW_INVALID");
@@ -396,18 +433,18 @@ public final class FileTransfer implements Closeable {
         return Collections.emptyList();
     }
 
-    private List<Outgoing> result(List<TlvView.Part> fields) throws IOException {
+    private List<Outgoing> result(List<TlvView.Part> fields, boolean classic) throws IOException {
         requireRegistered();
-        if (!associatedId(fields)) return Collections.emptyList();
+        if (!classic && !associatedId(fields)) return Collections.emptyList();
         // 记录观察或生成 ACK 前，完整验证身份及明确给出的原始结果。
         // 原始结果缺失与 TLV 封装非法或重复是不同情况。
         TlvView.Part raw = Wire.unique(fields, 0x02);
-        Integer value = raw == null ? null : Integer.valueOf(byteNumber(raw));
+        Integer value = raw == null ? null : Integer.valueOf(fileByte(raw, classic));
         Outgoing reply = new Outgoing(0x07, ackBody(false), true);
         resultObserved = true;
         peerResultRaw = value;
         if (completionFailure == null) { complete = false; stage = Stage.RESULT_OBSERVED; }
-        if (directInstall) {
+        if (directInstall && !classic) {
             // Wrist native w0.D does not branch on 28/07 tag2. Receipt + ACK ends
             // its file task; retain the raw value for diagnostics, not as an install verdict.
             if (completionFailure == null) {
@@ -432,13 +469,14 @@ public final class FileTransfer implements Closeable {
                 // 而不是在发送 ACK 之前抛出错误。
                 resultFailure(localIntegrityFailure);
             }
+        } else if (classic && value.intValue() != 1) {
+            resultFailure(new Core.Fault("FILE_TRANSFER_PEER_RESULT_" + value));
         }
-        // 其他明确的 u8 值只作为原始观察，绝不据此创建成功状态、
-        // 数据字节计数或安装与列表确认。
+        // Other raw values are never evidence of transfer/apply success.
         return Collections.singletonList(reply);
     }
 
-    private List<Outgoing> deviceError(byte[] body) throws IOException {
+    private List<Outgoing> deviceError(byte[] body, boolean classic) throws IOException {
         if (currentFileId < 0) return Collections.emptyList();
         List<TlvView.Part> decoded;
         TlvView.Part id;
@@ -446,7 +484,7 @@ public final class FileTransfer implements Closeable {
             decoded = fields(body);
             id = Wire.unique(decoded, 0x01);
             // 身份缺失或存在歧义时，无法证明归属，即使本任务 ID 为 0 也不例外。
-            if (id == null || byteNumber(id) != currentFileId) return Collections.emptyList();
+            if (id == null || fileByte(id, classic) != currentFileId) return Collections.emptyList();
         } catch (IOException unownedOrAmbiguous) {
             // 身份格式非法或重复时，无法证明通知属于哪个文件。
             return Collections.emptyList();
@@ -480,8 +518,7 @@ public final class FileTransfer implements Closeable {
     private long hashPosition(TlvView.Part field) throws IOException {
         if (field == null) return 0;
         if (field.value.length == 0 || field.value.length > 8) throw new Core.Fault("FILE_TRANSFER_HASH_POSITION_INVALID");
-        long value = 0;
-        for (byte b : field.value) value = (value << 8) | (b & 255L);
+        long value = readBigEndian(field, 8);
         if (value < 0 || value > size) throw new Core.Fault("FILE_TRANSFER_HASH_POSITION_INVALID");
         return value;
     }
@@ -625,7 +662,17 @@ public final class FileTransfer implements Closeable {
         return (int) fixedNumber(value, 1);
     }
 
-    /** Health metadata03/04读取完整非空BE1..4；文件单元仍只能使用合法u8 ID。 */
+    private static long readBigEndian(TlvView.Part field,int maxBytes)throws IOException {
+        if(field.value.length==0||field.value.length>maxBytes)throw new Core.Fault("FILE_TRANSFER_FIELD_WIDTH_"+Integer.toHexString(field.tag));
+        long value=0;for(byte b:field.value)value=(value<<8)|(b&255L);
+        return value;
+    }
+
+    private static int fileByte(TlvView.Part field,boolean classic)throws IOException {
+        return classic?metadataByteNumber(field):byteNumber(field);
+    }
+
+    /** Health reads complete BE1..4; the file-unit header still requires a valid u8 ID. */
     private static int metadataByteNumber(TlvView.Part value) throws IOException {
         long number = Core.number(value.value);
         if (number > 255) throw new Core.Fault("FILE_TRANSFER_METADATA_U8_RANGE_" + Integer.toHexString(value.tag));

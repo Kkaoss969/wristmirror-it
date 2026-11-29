@@ -32,6 +32,33 @@ public final class DeviceRefusal {
         try { return Long.parseLong(reason.substring(start, end)); } catch (NumberFormatException unsupported) { return 0L; }
     }
 
+    /**
+     * 在完整原因或操作摘要中查找本类可解释的码。
+     *
+     * 失败详情既可能是裸码串（{@code FILE_TRANSFER_INFO_ERROR_140004}），也可能是
+     * 含多个字段的操作摘要（{@code phase=FAILED reason=FILE_TRANSFER_INFO_ERROR_140004 …}）。
+     * 这里只匹配本类已知的码，且要求两侧都不是数字，避免把 list_age_ms、版本号
+     * 等数字误判成设备拒绝码；未知码仍不归类。
+     */
+    public static long knownCodeIn(String text) {
+        if (text == null || text.isEmpty()) return 0L;
+        for (String candidate : KNOWN_TEXT) {
+            int from = 0;
+            while (true) {
+                int at = text.indexOf(candidate, from);
+                if (at < 0) break;
+                int end = at + candidate.length();
+                boolean leftClear = at == 0 || !Character.isDigit(text.charAt(at - 1));
+                boolean rightClear = end >= text.length() || !Character.isDigit(text.charAt(end));
+                if (leftClear && rightClear) return Long.parseLong(candidate);
+                from = at + 1;
+            }
+        }
+        return 0L;
+    }
+
+    private static final String[] KNOWN_TEXT = {"140004", "100004", "140009"};
+
     /** 稳定的本地原因标签；未知码返回空串，不伪造设备语义。 */
     public static String reason(long code) {
         if (limited(code)) return "DEVICE_FILE_LIMITED_" + code;

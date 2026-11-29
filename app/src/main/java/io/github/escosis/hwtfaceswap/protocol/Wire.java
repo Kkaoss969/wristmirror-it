@@ -13,6 +13,8 @@ public final class Wire {
     /** TLV 最多 64 KiB，加上原生服务与命令字节后仍小于 65 KiB。 */
     public static final int MAX_NATIVE_PACKET_BYTES = TlvView.MAX_BYTES + 2;
     private static final int MAX_TEXT_BYTES = 32;
+    // WATCH 4 Pro 的现代列表观察到 type 08 的 65–92 字节编号。只对读列表提供有界兼容，不改命令文本上限。
+    private static final int MAX_EXTENDED_LIST_ID_BYTES = 128;
     // 单容器的字段上限不等于多条目列表的累计上限；累计节点仍有独立硬预算。
     private static final int MAX_TOTAL_FACE_FIELDS = 4096;
 
@@ -51,6 +53,16 @@ public final class Wire {
     /** 仅生成 TLV 数据体；原生命令与传输层另行提供 0x27/0x03 及原有帧封装。 */
     public static byte[] operation(String id, String ver) throws IOException {
         Core.resource(id, ver);
+        return selectInstalled(id, ver);
+    }
+
+    /** Activation only: preserve the exact ID and original version from the owned modern list. */
+    public static byte[] activation(TlvView.Face face) throws IOException {
+        if (!FacePolicy.canActivate(face)) throw new Core.Fault("SELECT_EXISTING_ACTIVATABLE_FACE");
+        return FacePolicy.canActivateExtendedId(face) ? selectInstalled(face.id, face.version) : operation(face.id, face.version);
+    }
+
+    private static byte[] selectInstalled(String id, String ver) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         append(out, 1, id.getBytes(StandardCharsets.US_ASCII));
         append(out, 2, ver.getBytes(StandardCharsets.US_ASCII));
@@ -128,7 +140,12 @@ public final class Wire {
 
     /** 非空且长度有界的 UTF-8 文本；不静默截断、不强制转换数字，也不替换非法字节。 */
     public static String text(List<TlvView.Part> fields, int tag) throws IOException {
-        TlvView.Part field = unique(fields, tag);
+        return text(unique(fields, tag));
+    }
+
+    public static boolean overlongText(TlvView.Part field) { return bytes(field) > MAX_TEXT_BYTES; }
+
+    private static String text(TlvView.Part field) throws IOException {
         if (field == null) return null;
         if (field.value.length == 0 || field.value.length > MAX_TEXT_BYTES) {
             throw new Core.Fault("WIRE_TEXT_LENGTH_INVALID");
@@ -159,39 +176,100 @@ public final class Wire {
     public static final class FaceListObservation {
         public final List<TlvView.Face> faces;
         public final List<IncompleteFace> incompleteEntries;
-        private FaceListObservation(List<TlvView.Face> faces, List<IncompleteFace> incomplete) {
+        public final int extendedIdRows, unknownEntries;
+        private FaceListObservation(List<TlvView.Face> faces, List<IncompleteFace> incomplete, int extendedIdRows, int unknownEntries) {
             this.faces = Collections.unmodifiableList(new ArrayList<TlvView.Face>(faces));
             this.incompleteEntries = Collections.unmodifiableList(new ArrayList<IncompleteFace>(incomplete));
+            this.extendedIdRows = extendedIdRows;
+            this.unknownEntries = unknownEntries;
         }
-        public boolean complete() { return incompleteEntries.isEmpty(); }
+        public boolean complete() { return incompleteEntries.isEmpty() && (extendedIdRows == 0 || unknownEntries == 0); }
+        public boolean hasOverlongText() {
+            for (IncompleteFace entry : incompleteEntries) if (entry.overlongText()) return true;
+            return false;
+        }
     }
 
     /** Incomplete entries remain non-targets; only bounded decimal resource IDs are retained for diagnostics. */
     public static final class IncompleteFace {
-        public final int index;
+        public final int index, idBytes, versionBytes;
         public final boolean missingId, missingVersion, missingType;
         public final String tags, observedId;
         public final Long observedType;
-        private IncompleteFace(int index, String id, String version, Long type, String tags) {
-            this.index = index; missingId = id == null; missingVersion = version == null; missingType = type == null; this.tags = tags;
+        private IncompleteFace(int index, String id, int idBytes, int versionBytes, Long type, String tags) {
+            this.index = index; this.idBytes = idBytes; this.versionBytes = versionBytes;
+            missingId = idBytes <= 0; missingVersion = versionBytes <= 0; missingType = type == null; this.tags = tags;
             observedId = id != null && id.matches("[0-9]{1,11}") ? id : null;
             observedType = type;
         }
+        private boolean overlongText() { return idBytes > MAX_TEXT_BYTES || versionBytes > MAX_TEXT_BYTES; }
         public String summary() {
             return "entry_index=" + index + " missing_id=" + missingId + " missing_version=" + missingVersion +
-                    " missing_type=" + missingType + " observed_id=" + observedId + " observed_type=" + observedType +
+                    " missing_type=" + missingType + " id_bytes=" + idBytes + " version_bytes=" + versionBytes +
+                    " overlong_text=" + overlongText() + " observed_id=" + observedId + " observed_type=" + observedType +
                     " id_only_not_resource_key=true tags=" + tags;
         }
     }
 
-    /** Absent/empty required row fields can be isolated for display; no default identity or type is invented. */
+    /** Only row-local missing/empty fields and overlong ID/version fields are isolated; never guess an identity. */
     public static FaceListObservation observeFaces(List<TlvView.Part> fields) throws IOException {
-        return readFaces(fields, true);
+        return observeFaces(fields, false);
     }
 
-    private static String observedText(List<TlvView.Part> data, int tag) throws IOException {
-        TlvView.Part field = unique(data, tag);
-        return field == null || field.value.length == 0 ? null : text(data, tag);
+    /** Only the owner of a verified modern list reply may enable the extended-ID observation. */
+    public static FaceListObservation observeFaces(List<TlvView.Part> fields, boolean verifiedModernReply) throws IOException {
+        return readFaces(fields, true, false, verifiedModernReply);
+    }
+
+    /** Classic replies may be partial, but an unknown or unusable nonempty container is not an empty list. */
+    public static FaceListObservation observeClassicFaces(List<TlvView.Part> fields) throws IOException {
+        FaceListObservation result = readFaces(fields, true, true, false);
+        if (result.faces.isEmpty() && !result.complete() && !result.hasOverlongText()) {
+            throw new Core.Fault("WIRE_FACE_LIST_NO_USABLE_ROWS");
+        }
+        return result;
+    }
+
+    private static int bytes(TlvView.Part field) { return field == null ? -1 : field.value.length; }
+
+    private static String observedText(TlvView.Part field) throws IOException {
+        int length = bytes(field);
+        // Reject the entire field, not a truncated value that could alias an installed resource.
+        return length <= 0 || length > MAX_TEXT_BYTES ? null : text(field);
+    }
+
+    /** Preserve a bounded, unambiguous opaque ID, never a padded decimal ID or a guessed key. */
+    private static String extendedListId(TlvView.Part field, String version, Long type, Long expand) {
+        int length = bytes(field);
+        if (length <= MAX_TEXT_BYTES || length > MAX_EXTENDED_LIST_ID_BYTES || version == null || type == null
+                || (type & ~FacePolicy.CURRENT) != FacePolicy.EDITABLE || (expand != null && expand != 0)) return null;
+        try {
+            Core.resource("0", version); // Only validate the accompanying version; no ID is derived from it.
+            String id = Core.utf8(field.value);
+            // An exact ASCII token with a letter cannot equal a numeric resource ID after zero stripping.
+            // Do not guess at the meaning of binary, padded or otherwise ambiguous values.
+            return id.matches("[A-Za-z0-9._:/+=@-]+") && id.matches(".*[A-Za-z].*") ? id : null;
+        } catch (IOException invalid) {
+            return null; // Keep the list incomplete; never decode with replacement or trim to fit.
+        }
+    }
+
+    // Shared validation of post-operation observations, distinct from command target validation.
+    static boolean observedFace(TlvView.Face face) {
+        return face != null && (face.extendedIdBytes != 0 || observedShortText(face.id))
+                && observedShortText(face.version) && observedUnsignedNumber(face.type)
+                && (face.expandType == null || observedUnsignedNumber(face.expandType));
+    }
+
+    private static boolean observedShortText(String text) {
+        if (text == null || text.isEmpty() || text.length() > MAX_TEXT_BYTES) return false;
+        byte[] value = text.getBytes(StandardCharsets.UTF_8);
+        try { return value.length <= MAX_TEXT_BYTES && text.equals(Core.utf8(value)); }
+        catch (IOException invalid) { return false; }
+    }
+
+    private static boolean observedUnsignedNumber(Long value) {
+        return value != null && value >= 0 && value <= 0xffffffffL;
     }
 
     private static Long observedNumber(List<TlvView.Part> data, int tag) throws IOException {
@@ -200,6 +278,11 @@ public final class Wire {
     }
 
     private static FaceListObservation readFaces(List<TlvView.Part> fields, boolean allowIncomplete) throws IOException {
+        return readFaces(fields, allowIncomplete, false, false);
+    }
+
+    private static FaceListObservation readFaces(List<TlvView.Part> fields, boolean allowIncomplete, boolean classic,
+                                                 boolean allowExtendedId) throws IOException {
         TlvView.Part root = unique(fields, 0x81);
         if (root == null) throw new Core.Fault("WIRE_FACE_LIST_ROOT_MISSING");
         Budget budget = new Budget();
@@ -207,23 +290,37 @@ public final class Wire {
         List<TlvView.Part> entries = budget.decode(root.value);
         List<TlvView.Face> out = new ArrayList<TlvView.Face>();
         List<IncompleteFace> incomplete = new ArrayList<IncompleteFace>();
-        int index = 0;
+        int index = 0, extendedIdRows = 0, unknownEntries = 0;
         for (TlvView.Part entry : entries) {
-            if (entry.tag != 0x82) continue;
+            if (entry.tag != 0x82) {
+                if (classic) throw new Core.Fault("WIRE_FACE_LIST_ENTRY_UNSUPPORTED");
+                unknownEntries++;
+                continue;
+            }
             List<TlvView.Part> data = budget.decode(entry.value);
-            String id = allowIncomplete ? observedText(data, 3) : text(data, 3);
-            String ver = allowIncomplete ? observedText(data, 4) : text(data, 4);
+            TlvView.Part idField = unique(data, 3);
+            String id = allowIncomplete ? observedText(idField) : text(idField);
+            TlvView.Part versionField = unique(data, 4);
+            String ver = allowIncomplete ? observedText(versionField) : text(versionField);
             Long type = allowIncomplete ? observedNumber(data, 5) : number(data, 5);
             Long expand = number(data, 7);
+            int extendedIdBytes = 0;
+            if (allowExtendedId && id == null) {
+                id = extendedListId(idField, ver, type, expand);
+                if (id != null) {
+                    extendedIdBytes = bytes(idField);
+                    extendedIdRows++;
+                }
+            }
             if (id == null || ver == null || type == null) {
                 if (!allowIncomplete) throw new Core.Fault("WIRE_FACE_REQUIRED_FIELD_MISSING");
-                incomplete.add(new IncompleteFace(index, id, ver, type, TlvView.tags(data)));
+                incomplete.add(new IncompleteFace(index, id, bytes(idField), bytes(versionField), type, TlvView.tags(data)));
             } else {
-                out.add(new TlvView.Face(id, ver, type, expand));
+                out.add(new TlvView.Face(id, ver, type, expand, extendedIdBytes));
             }
             index++;
         }
-        return new FaceListObservation(out, incomplete);
+        return new FaceListObservation(out, incomplete, extendedIdRows, unknownEntries);
     }
 
     private static void validateParts(List<TlvView.Part> fields) throws IOException {

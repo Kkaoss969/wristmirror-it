@@ -6,6 +6,7 @@ import android.annotation.SuppressLint;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
+import io.github.escosis.hwtfaceswap.protocol.Core;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -19,6 +20,11 @@ public final class RfcommChannel implements LinkChannel {
     private final ExecutorService reader=Executors.newSingleThreadExecutor(),writer=Executors.newSingleThreadExecutor();private final AtomicBoolean closed=new AtomicBoolean(),reported=new AtomicBoolean();
     private volatile BluetoothSocket socket;private volatile OutputStream output;private final AtomicInteger queuedBytes=new AtomicInteger();
     public RfcommChannel(BluetoothAdapter adapter,BluetoothDevice device,long epoch,Listener listener,boolean secure){this.adapter=adapter;this.device=device;this.epoch=epoch;this.listener=listener;this.secure=secure;}
+
+    /** Ordinary BR never treats an insecure socket or a removed Android bond as authorized. */
+    @SuppressLint("MissingPermission") boolean isSecureBonded() {
+        return secure && !closed.get() && output != null && device.getBondState() == BluetoothDevice.BOND_BONDED;
+    }
 
     @SuppressLint("MissingPermission") public void connect(){reader.execute(()->{
         String phase="CANCEL_DISCOVERY";
@@ -57,12 +63,30 @@ public final class RfcommChannel implements LinkChannel {
         return "UNKNOWN";
     }
 
-    public void send(List<byte[]> frames,int peerMtu,int intervalMs)throws IOException{
+    public void send(List<byte[]> frames,int peerMtu,int intervalMs)throws IOException{enqueue(frames,peerMtu,intervalMs,false);}
+    void sendWhileBonded(List<byte[]> frames,int peerMtu,int intervalMs)throws IOException{
+        if(!isSecureBonded())throw new Core.Fault("LEGACY_BR_SECURE_BOND_REQUIRED");
+        enqueue(frames,peerMtu,intervalMs,true);
+    }
+    private void enqueue(List<byte[]> frames,int peerMtu,int intervalMs,boolean requireBond)throws IOException{
         if(closed.get()||output==null)throw new IOException("TRANSPORT_NOT_READY");if(frames==null||frames.size()>256)throw new IOException("FRAME_QUEUE_LIMIT");
         final List<byte[]> owned=new ArrayList<>();int total=0;for(byte[] f:frames){if(f==null||(total+=f.length)>2*1024*1024)throw new IOException("FRAME_QUEUE_LIMIT");owned.add(f.clone());}
         final int mtu=peerMtu>=16&&peerMtu<=65540?peerMtu:1024,delay=Math.max(0,Math.min(intervalMs,1000));
         final int reservation=total;if(queuedBytes.addAndGet(reservation)>4*1024*1024){queuedBytes.addAndGet(-reservation);throw new IOException("RFCOMM_QUEUE_LIMIT");}
-        try{writer.execute(()->{try{for(byte[] frame:owned){for(int p=0;p<frame.length;p+=mtu){if(closed.get())return;OutputStream out=output;if(out==null)throw new IOException();out.write(frame,p,Math.min(mtu,frame.length-p));out.flush();if(delay>0)Thread.sleep(delay);}}}catch(Exception e){fail(failureDetail("WRITE",secure,e));}finally{queuedBytes.addAndGet(-reservation);}});}catch(RejectedExecutionException e){queuedBytes.addAndGet(-reservation);throw new IOException("TRANSPORT_CLOSED");}
+        try{writer.execute(()->{
+            try{
+                for(byte[] frame:owned){
+                    if(closed.get())return;
+                    if(requireBond&&!isSecureBonded()){fail("LEGACY_BR_SECURE_BOND_REQUIRED");return;}
+                    for(int p=0;p<frame.length;p+=mtu){
+                        if(closed.get())return;
+                        OutputStream out=output;if(out==null)throw new IOException();
+                        out.write(frame,p,Math.min(mtu,frame.length-p));out.flush();if(delay>0)Thread.sleep(delay);
+                    }
+                }
+            }catch(Exception e){fail(failureDetail("WRITE",secure,e));}
+            finally{queuedBytes.addAndGet(-reservation);}
+        });}catch(RejectedExecutionException e){queuedBytes.addAndGet(-reservation);throw new IOException("TRANSPORT_CLOSED");}
     }
     private void fail(String why){if(!closed.get()&&reported.compareAndSet(false,true))listener.onFailure(epoch,why);close();}
     public void close(){if(!closed.compareAndSet(false,true))return;BluetoothSocket s=socket;output=null;if(s!=null)try{s.close();}catch(IOException ignored){}reader.shutdownNow();writer.shutdownNow();}

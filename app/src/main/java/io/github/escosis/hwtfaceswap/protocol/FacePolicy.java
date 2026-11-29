@@ -54,10 +54,17 @@ public final class FacePolicy {
      * 但这不允许新文件、特殊配置、版本改写或推定许可；未知/无效资源仍禁用。
      */
     public static boolean canActivate(TlvView.Face face) {
+        if(canActivateExtendedId(face))return true;
         if(!typeObserved(face) || !face.validResource())return false;
         if((face.type.longValue()&~KNOWN_RAW_BITS)!=0)return false;
         long expand=effectiveExpandType(face);
         return expand>=0 && expand<=EXPAND_STICKER;
+    }
+
+    /** The verified modern-list marker qualifies only for installed-resource activation, not deletion or replacement. */
+    static boolean canActivateExtendedId(TlvView.Face face) {
+        return typeObserved(face) && face.extendedIdBytes>0 &&
+                (face.type&~CURRENT)==EDITABLE && effectiveExpandType(face)==0;
     }
 
     /**
@@ -66,6 +73,7 @@ public final class FacePolicy {
      */
     public static String kind(TlvView.Face face) {
         if(face==null)return Tr.tr("类型未确认", "Tipo non confermato", "Type not confirmed", "Tipo no confirmado", "Type non confirmé", "Tipo não confirmado", "Tipo não confirmado", "Типът не е потвърден", "Tür doğrulanmadı", "Typ nicht bestätigt", "Тип не подтверждён");
+        if(face.extendedIdBytes!=0)return Tr.tr("长编号表盘", "Quadrante con ID lungo", "Long-ID watch face", "Esfera con ID largo", "Cadran à ID long", "Mostrador com ID longo", "Mostrador com ID longo", "Циферблат с дълъг ID", "Uzun kimlikli kadran", "Zifferblatt mit langer ID", "Циферблат с длинным ID");
         String special=null;
         if(has(face,VIDEO)||expand(face,EXPAND_VIDEO))special=Tr.tr("视频表盘", "Quadrante video", "Video watch face", "Esfera de vídeo", "Cadran vidéo", "Mostrador de vídeo", "Mostrador de vídeo", "Видео циферблат", "Video kadranı", "Video-Zifferblatt", "Видеоциферблат");
         if(has(face,PHOTO)||expand(face,EXPAND_PHOTO))special=Tr.tr("相册表盘", "Quadrante galleria", "Photo watch face", "Esfera de fotos", "Cadran photo", "Mostrador de fotos", "Mostrador de fotos", "Циферблат със снимки", "Fotoğraf kadranı", "Foto-Zifferblatt", "Циферблат с фото");

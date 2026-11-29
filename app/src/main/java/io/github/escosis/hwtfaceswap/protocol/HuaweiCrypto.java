@@ -28,9 +28,9 @@ public final class HuaweiCrypto {
 
     // 从静态验证的协议取值方法中取得的公开、固定协议常量。
     // 它们不是任何个人的 PIN、授权凭据或持久化密钥。
-    private static final byte[] PIN_VERSION_1_4 = literal("70FB6C24035FDB552F38898AEEDE3F69");
-    private static final byte[] PIN_VERSION_2 = literal("93ACDEF76ACB09857DBFE5261AABCD78");
-    private static final byte[] PIN_VERSION_OTHER = literal("9C2763A9CCE134766DE3FF6118200553");
+    private static final byte[] VERSION_MATERIAL_1 = literal("70FB6C24035FDB552F38898AEEDE3F69");
+    private static final byte[] VERSION_MATERIAL_2 = literal("93ACDEF76ACB09857DBFE5261AABCD78");
+    private static final byte[] VERSION_MATERIAL_3 = literal("9C2763A9CCE134766DE3FF6118200553");
 
     private HuaweiCrypto() {}
 
@@ -142,9 +142,19 @@ public final class HuaweiCrypto {
 
     /** 公开、固定的 16 字节 PIN 传输密钥，每次调用均返回新副本。 */
     public static byte[] pinMagic(int authVersion) {
-        if (authVersion == 1 || authVersion == 4) return PIN_VERSION_1_4.clone();
-        if (authVersion == 2) return PIN_VERSION_2.clone();
-        return PIN_VERSION_OTHER.clone();
+        if (authVersion == 1 || authVersion == 4) return VERSION_MATERIAL_1.clone();
+        if (authVersion == 2) return VERSION_MATERIAL_2.clone();
+        return VERSION_MATERIAL_3.clone();
+    }
+
+    /** 普通 BR 应答使用相同的公开版本常量，但不是 PIN 派生，也不沿用 PIN 的未知版本回退。 */
+    static byte[] normalBrProofMaterial(int version) throws IOException {
+        switch (version) {
+            case 1: return VERSION_MATERIAL_1.clone();
+            case 2: return VERSION_MATERIAL_2.clone();
+            case 3: return VERSION_MATERIAL_3.clone();
+            default: throw new Core.Fault("LEGACY_BR_VERSION_UNSUPPORTED_" + version);
+        }
     }
 
     /** 保守限定所支持的 AES 密钥长度，不表示设备 Secret 长度经过实测。 */

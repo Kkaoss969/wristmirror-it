@@ -9,8 +9,12 @@ public final class FrameCodec {
     private FrameCodec() {}
     public static int crc16(byte[] data,int offset,int length){int crc=0;for(int i=offset;i<offset+length;i++){crc^=(data[i]&255)<<8;for(int bit=0;bit<8;bit++)crc=(crc&0x8000)!=0?((crc<<1)^0x1021)&0xffff:(crc<<1)&0xffff;}return crc;}
     public static final class Packet {
-        public final int service,command;private final byte[] body;
-        public Packet(int service,int command,byte[] body){this.service=service;this.command=command;this.body=body.clone();}
+        public final int service,command;
+        /** Caller-supplied local stamp of the packet's first bytes; never a wire nonce. */
+        public final long ingressStamp;
+        private final byte[] body;
+        public Packet(int service,int command,byte[] body){this(service,command,body,0);}
+        private Packet(int service,int command,byte[] body,long ingressStamp){this.service=service;this.command=command;this.body=body.clone();this.ingressStamp=ingressStamp;}
         public byte[] body(){return body.clone();}
     }
     private static byte[] framed(int control,int sequence,byte[] data)throws IOException{
@@ -32,14 +36,17 @@ public final class FrameCodec {
     }
     public static final class Decoder {
         private byte[] pending=new byte[0];private ByteArrayOutputStream assembly;private int nextSeq;private long started;private int errors;private String lastError="";
+        private long pendingStamp,assemblyStamp;
         public int errors(){return errors;}public String lastError(){return lastError;}
-        public void clear(){pending=new byte[0];assembly=null;nextSeq=0;started=0;errors=0;lastError="";}
-        private void bad(String why){errors++;lastError=why;assembly=null;nextSeq=0;started=0;}
-        public List<Packet> receive(byte[] input,long now)throws IOException{
+        public void clear(){pending=new byte[0];assembly=null;nextSeq=0;started=pendingStamp=assemblyStamp=0;errors=0;lastError="";}
+        private void bad(String why){errors++;lastError=why;assembly=null;nextSeq=0;started=assemblyStamp=0;}
+        public List<Packet> receive(byte[] input,long now)throws IOException{return receive(input,now,0);}
+        public List<Packet> receive(byte[] input,long now,long ingressStamp)throws IOException{
             if(input==null||input.length>MAX_FRAME*2)throw new Core.Fault("FRAME_RX_LIMIT");
             if(assembly!=null&&now-started>15000)bad("FRAME_ASSEMBLY_TIMEOUT");
-            if(pending.length+input.length>MAX_FRAME*3){bad("FRAME_BUFFER_LIMIT");pending=new byte[0];throw new Core.Fault("FRAME_BUFFER_LIMIT");}
-            byte[] joined=new byte[pending.length+input.length];System.arraycopy(pending,0,joined,0,pending.length);System.arraycopy(input,0,joined,pending.length,input.length);int cursor=0;List<Packet> out=new ArrayList<>();
+            int previous=pending.length;
+            if(previous+input.length>MAX_FRAME*3){bad("FRAME_BUFFER_LIMIT");pending=new byte[0];pendingStamp=0;throw new Core.Fault("FRAME_BUFFER_LIMIT");}
+            byte[] joined=new byte[previous+input.length];System.arraycopy(pending,0,joined,0,previous);System.arraycopy(input,0,joined,previous,input.length);int cursor=0;List<Packet> out=new ArrayList<>();
             while(cursor<joined.length){
                 if((joined[cursor]&255)!=0x5a){cursor++;bad("FRAME_MAGIC_RESYNC");continue;}
                 if(joined.length-cursor<3)break;
@@ -48,21 +55,28 @@ public final class FrameCodec {
                 if(joined.length-cursor<total)break;
                 int expected=((joined[cursor+total-2]&255)<<8)|(joined[cursor+total-1]&255);
                 if(crc16(joined,cursor,total-2)!=expected){cursor++;bad("FRAME_CRC");continue;}
+                long frameStamp=cursor<previous?pendingStamp:ingressStamp;
                 byte[] frame=Arrays.copyOfRange(joined,cursor,cursor+total);cursor+=total;
                 int control=frame[3]&255;
                 if(control==0){
                     if(total<8){bad("FRAME_UNSLICED_SHORT");continue;}
                     if(assembly!=null)bad("FRAME_UNSLICED_INTERRUPTED_SLICES");
-                    out.add(new Packet(frame[4]&255,frame[5]&255,Arrays.copyOfRange(frame,6,total-2)));continue;
+                    out.add(new Packet(frame[4]&255,frame[5]&255,Arrays.copyOfRange(frame,6,total-2),frameStamp));continue;
                 }
                 if(control<1||control>3||total<7){bad("FRAME_CONTROL");continue;}
                 int seq=frame[4]&255;byte[] data=Arrays.copyOfRange(frame,5,total-2);
-                if(control==1){if(seq!=0||data.length<2){bad("FRAME_FIRST_SLICE");continue;}if(assembly!=null)bad("FRAME_OVERLAPPING_SLICES");assembly=new ByteArrayOutputStream();started=now;nextSeq=0;}
+                if(control==1){if(seq!=0||data.length<2){bad("FRAME_FIRST_SLICE");continue;}if(assembly!=null)bad("FRAME_OVERLAPPING_SLICES");assembly=new ByteArrayOutputStream();started=now;nextSeq=0;assemblyStamp=frameStamp;}
                 if(assembly==null||seq!=nextSeq){bad("FRAME_SLICE_SEQUENCE");continue;}
                 if(assembly.size()+data.length>MAX_BODY+2){bad("FRAME_BODY_LIMIT");continue;}
                 assembly.write(data,0,data.length);nextSeq++;
-                if(control==3){byte[] logical=assembly.toByteArray();assembly=null;nextSeq=0;started=0;if(logical.length<2){bad("FRAME_SLICED_SHORT");continue;}out.add(new Packet(logical[0]&255,logical[1]&255,Arrays.copyOfRange(logical,2,logical.length)));}
+                if(control==3){
+                    byte[] logical=assembly.toByteArray();assembly=null;nextSeq=0;started=0;
+                    if(logical.length<2){bad("FRAME_SLICED_SHORT");continue;}
+                    out.add(new Packet(logical[0]&255,logical[1]&255,Arrays.copyOfRange(logical,2,logical.length),assemblyStamp));
+                    assemblyStamp=0;
+                }
             }
+            pendingStamp=cursor<previous?pendingStamp:ingressStamp;
             pending=Arrays.copyOfRange(joined,cursor,joined.length);return Collections.unmodifiableList(out);
         }
     }
