@@ -42,10 +42,21 @@ public final class FacePolicy {
      * 这不代表预置、试用或未知条目在所有固件上都无法替换。
      */
     public static boolean eligible(TlvView.Face face) {
-        if(!typeObserved(face) || !face.validResource())return false;
+        return ordinaryWritableType(face) && face.validResource();
+    }
+    /** Delete may preserve a verified empty version; replacement still needs a numeric baseline. */
+    public static boolean canDelete(TlvView.Face face) {
+        return ordinaryWritableType(face) && (face.validResource() || observedEmptyVersion(face));
+    }
+    private static boolean ordinaryWritableType(TlvView.Face face) {
+        if(!typeObserved(face))return false;
         long type=face.type.longValue();
         if((type&~KNOWN_RAW_BITS)!=0 || (type&SUPPORT_DELETE)==0 || (type&INELIGIBLE_BITS)!=0)return false;
         return effectiveExpandType(face)==0;
+    }
+    static boolean observedEmptyVersion(TlvView.Face face) {
+        return face!=null && face.emptyVersionObserved && face.extendedIdBytes==0 && "".equals(face.version)
+                && face.id!=null && face.id.matches("[0-9]{1,11}");
     }
 
     /**
@@ -55,7 +66,7 @@ public final class FacePolicy {
      */
     public static boolean canActivate(TlvView.Face face) {
         if(canActivateExtendedId(face))return true;
-        if(!typeObserved(face) || !face.validResource())return false;
+        if(!typeObserved(face) || !(face.validResource() || observedEmptyVersion(face)))return false;
         if((face.type.longValue()&~KNOWN_RAW_BITS)!=0)return false;
         long expand=effectiveExpandType(face);
         return expand>=0 && expand<=EXPAND_STICKER;

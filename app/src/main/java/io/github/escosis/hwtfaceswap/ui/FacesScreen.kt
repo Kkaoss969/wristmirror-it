@@ -39,6 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -68,6 +69,7 @@ import io.github.escosis.hwtfaceswap.FaceItem
 import io.github.escosis.hwtfaceswap.SourceInfo
 import io.github.escosis.hwtfaceswap.protocol.PayloadKinds
 import io.github.escosis.hwtfaceswap.UiPolicy
+import kotlinx.coroutines.launch
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.IconButton
@@ -76,6 +78,9 @@ import top.yukonga.miuix.kmp.theme.MiuixTheme
 
 // Referential snapshots also replace equal-valued objects, so old callbacks cannot retain a new
 // actions/context owner merely because its equals() implementation says the objects are equal.
+// 表盘列表前的固定项为文件卡片、列表标题；结果卡只在有操作时插入。
+private const val FIRST_FACE_ITEM_INDEX = 2
+
 private class FacesScreenRenderFrame(
     val state: AppUiState,
     val actions: AppActions,
@@ -144,6 +149,18 @@ internal fun FacesScreen(
     }
     val listState = rememberLazyListState()
     val expansionScroll = rememberCardExpansionScroll(listState)
+    val scope = rememberCoroutineScope()
+    // 只滚到第一条表盘卡片；是否可操作仍由该卡片按当前状态独立判定。
+    val guideToFaceList: (FacePageGuide) -> Unit = { guide ->
+        if (guide == FacePageGuide.REPLACE_SELECT) {
+            val firstFace = if (pageOperationCardVisible(host.state().operation)) FIRST_FACE_ITEM_INDEX + 1 else FIRST_FACE_ITEM_INDEX
+            scope.launch {
+                expansionScroll.cancelAll()
+                listState.animateScrollToItem(firstFace)
+            }
+            Toast.makeText(context, Tr.tr("展开目标表盘的信息，再点击「替换」即可替换安装", "Espandi le informazioni del quadrante da sostituire, poi tocca «Sostituisci» per installare in sostituzione", "Expand the info of the watch face to replace, then tap «Replace» to install by replacement", "Despliega la información de la esfera que quieres sustituir y toca «Sustituir» para instalar por sustitución", "Développez les infos du cadran à remplacer, puis touchez «Remplacer» pour installer par remplacement", "Expanda as informações do mostrador a substituir e toque em «Substituir» para instalar por substituição", "Expanda as informações do mostrador a substituir e toque em «Substituir» para instalar por substituição", "Разгънете информацията за циферблата, който ще заменяте, и докоснете „Замяна“, за да инсталирате чрез замяна", "Değiştirilecek kadranın bilgilerini açın, ardından değiştirerek yüklemek için «Değiştir»e dokunun", "Klappe die Infos des zu ersetzenden Zifferblatts auf und tippe auf „Ersetzen“, um durch Ersetzen zu installieren", "Разверните сведения о циферблате, который нужно заменить, и нажмите «Заменить», чтобы установить заменой"), Toast.LENGTH_LONG).show()
+        }
+    }
     // Validation only cancels invalid in-flight intents; refresh/name/state updates never create one.
     LaunchedEffect(renderFrame) { expansionScroll.validate() }
     // 只随同一连接的刷新开始触发一次；型号回显、进度等普通重组不会重复提示。
@@ -214,7 +231,7 @@ internal fun FacesScreen(
                     }
                 }
                 Spacer(Modifier.height(16.dp))
-                FacePageActions(state, actions, host, onPickHwt)
+                FacePageActions(state, actions, host, onPickHwt, guideToFaceList)
             }
         }
         if (pageOperationCardVisible(state.operation)) {
@@ -222,7 +239,7 @@ internal fun FacesScreen(
         }
         item(key = "list_heading") {
             SectionHeading(when {
-                state.listReady -> Tr.tr("全部表盘（${state.faces.size}）", "Tutti i quadranti (${state.faces.size})", "All watch faces (${state.faces.size})", "Todas las esferas (${state.faces.size})", "Tous les cadrans (${state.faces.size})", "Todos os mostradores (${state.faces.size})", "Todos os mostradores (${state.faces.size})", "Всички циферблати (${state.faces.size})", "Tüm kadranlar (${state.faces.size})", "Alle Zifferblätter (${state.faces.size})", "Все циферблаты (${state.faces.size})")
+                state.listReady && state.listComplete -> Tr.tr("全部表盘（${state.faces.size}）", "Tutti i quadranti (${state.faces.size})", "All watch faces (${state.faces.size})", "Todas las esferas (${state.faces.size})", "Tous les cadrans (${state.faces.size})", "Todos os mostradores (${state.faces.size})", "Todos os mostradores (${state.faces.size})", "Всички циферблати (${state.faces.size})", "Tüm kadranlar (${state.faces.size})", "Alle Zifferblätter (${state.faces.size})", "Все циферблаты (${state.faces.size})")
                 state.faces.isNotEmpty() -> Tr.tr("已读取的表盘（${state.faces.size}）", "Quadranti letti (${state.faces.size})", "Watch faces read (${state.faces.size})", "Esferas leídas (${state.faces.size})", "Cadrans lus (${state.faces.size})", "Mostradores lidos (${state.faces.size})", "Mostradores lidos (${state.faces.size})", "Прочетени циферблати (${state.faces.size})", "Okunan kadranlar (${state.faces.size})", "Gelesene Zifferblätter (${state.faces.size})", "Прочитанные циферблаты (${state.faces.size})")
                 else -> Tr.tr("表盘列表", "Elenco dei quadranti", "Watch face list", "Lista de esferas", "Liste des cadrans", "Lista de mostradores", "Lista de mostradores", "Списък с циферблати", "Kadran listesi", "Zifferblattliste", "Список циферблатов")
             })
@@ -232,7 +249,8 @@ internal fun FacesScreen(
                 EmptyCard(
                     title = when {
                         state.listRefreshing -> Tr.tr("正在读取表盘", "Lettura dei quadranti", "Reading watch faces", "Leyendo esferas", "Lecture des cadrans", "A ler os mostradores", "Lendo os mostradores", "Четене на циферблатите", "Kadranlar okunuyor", "Zifferblätter werden gelesen", "Чтение циферблатов")
-                        state.listReady -> Tr.tr("手表返回了空列表", "Il watch ha restituito un elenco vuoto", "The watch returned an empty list", "El reloj devolvió una lista vacía", "La montre a renvoyé une liste vide", "O relógio devolveu uma lista vazia", "O relógio retornou uma lista vazia", "Часовникът върна празен списък", "Saat boş bir liste döndürdü", "Die Uhr hat eine leere Liste geliefert", "Часы вернули пустой список")
+                        state.listReady && state.listComplete -> Tr.tr("手表返回了空列表", "Il watch ha restituito un elenco vuoto", "The watch returned an empty list", "El reloj devolvió una lista vacía", "La montre a renvoyé une liste vide", "O relógio devolveu uma lista vazia", "O relógio retornou uma lista vazia", "Часовникът върна празен списък", "Saat boş bir liste döndürdü", "Die Uhr hat eine leere Liste geliefert", "Часы вернули пустой список")
+                        state.listReady -> Tr.tr("没有读到信息完整的表盘", "Nessun quadrante letto con informazioni complete", "No watch face with complete info was read", "No se leyó ninguna esfera con información completa", "Aucun cadran avec des infos complètes n'a été lu", "Não foi lido nenhum mostrador com informações completas", "Nenhum mostrador com informações completas foi lido", "Не е прочетен циферблат с пълна информация", "Bilgileri eksiksiz kadran okunamadı", "Kein Zifferblatt mit vollständigen Infos gelesen", "Не прочитано ни одного циферблата с полной информацией")
                         else -> Tr.tr("尚未读取到表盘", "Nessun quadrante letto finora", "No watch faces read yet", "Aún no se ha leído ninguna esfera", "Aucun cadran lu pour l'instant", "Ainda não foi lido nenhum mostrador", "Nenhum mostrador lido ainda", "Все още не са прочетени циферблати", "Henüz kadran okunmadı", "Noch keine Zifferblätter gelesen", "Циферблаты ещё не прочитаны")
                     },
                     message = when {

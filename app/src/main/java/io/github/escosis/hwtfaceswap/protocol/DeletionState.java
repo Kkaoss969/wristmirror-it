@@ -12,6 +12,7 @@ public final class DeletionState {
     public enum Action { NONE, QUERY }
     public final String id,version;
     public final boolean wasCurrent;
+    private final boolean emptyVersionObserved;
     public Phase phase=Phase.WAIT_DEVICE;
     public String reason="WAITING_DELETE_RESPONSE_OR_REPORT";
     public Long operationError,need,operationEcho,reportError;
@@ -22,14 +23,20 @@ public final class DeletionState {
     public String newCurrentId;
     private long lastObservedQuery=-1L;
     public DeletionState(String id,String version) throws IOException {this(id,version,false);}
-    public DeletionState(String id,String version,boolean current) throws IOException {Core.resource(id,version);this.id=id;this.version=version;wasCurrent=current;}
+    public DeletionState(String id,String version,boolean current) throws IOException {this(id,version,current,false);}
+    public DeletionState(TlvView.Face face) throws IOException {this(face.id,face.version,FacePolicy.current(face),FacePolicy.observedEmptyVersion(face));}
+    private DeletionState(String id,String version,boolean current,boolean emptyVersionObserved) throws IOException {
+        if(!emptyVersionObserved)Core.resource(id,version);
+        this.id=id;this.version=version;wasCurrent=current;
+        this.emptyVersionObserved=emptyVersionObserved;
+    }
     public boolean matches(String id,String version){return this.id.equals(id)&&this.version.equals(version);}
     public boolean terminal(){return phase==Phase.DELETED||phase==Phase.FAILED||phase==Phase.CANCELLED||phase==Phase.TIMED_OUT;}
     public Action operation(Long error,Long transferNeed,Long echo) {
         // 可选的回显值 1 代表其他操作，绝不视为删除响应。
         if(echo!=null&&echo.longValue()!=2)return Action.NONE;
         operationError=error;need=transferNeed;operationEcho=echo;
-        if(error!=null&&error.longValue()!=0){fail("DELETE_OPERATION_ERROR",error);return Action.NONE;}
+        if(error!=null&&error.longValue()!=0&&!(emptyVersionObserved&&error.longValue()==100000)){fail("DELETE_OPERATION_ERROR",error);return Action.NONE;}
         if(terminal())return Action.NONE;
         // 0105 日志证明本机 27/03 回包缺 7F；原厂 Health/腕连 都把缺失的 7F 初始化成 0。原始观测保留 null，
         // 但删除判定仍要求独立的后续列表确认，不会仅凭这一帧就认定删除成功。
@@ -52,13 +59,21 @@ public final class DeletionState {
         return Action.QUERY;
     }
     public void list(List<TlvView.Face> faces,int generation,boolean ownQuery,long querySerial) {
+        list(faces,generation,ownQuery,querySerial,true,false,0);
+    }
+    /** Count absence only when other IDs remain accounted for and the target ID itself is no longer observed. */
+    public void list(List<TlvView.Face> faces,int generation,boolean ownQuery,long querySerial,
+                     boolean otherIdsRetained,boolean targetIdObserved,int incompleteCurrentCount) {
         listObservations++;
         if(terminal()||phase!=Phase.WAIT_LIST||!ownQuery||signalGeneration==0||generation!=signalGeneration||querySerial<=0||querySerial<=lastObservedQuery)return;
         lastObservedQuery=querySerial;
         if(faces==null){fail("DELETE_LIST_MISSING",null);return;}
-        if(faces.size()>TlvView.MAX_FIELDS){fail("DELETE_LIST_LIMIT",null);return;}
-        idAbsent=true;versionAbsent=true;currentCount=0;newCurrentId=null;boolean validCurrent=true;
-        for(TlvView.Face face:faces){if(!Wire.observedFace(face)){fail("DELETE_LIST_INVALID",null);return;}if(id.equals(face.id)){idAbsent=false;if(version.equals(face.version))versionAbsent=false;}if(FacePolicy.current(face)){currentCount++;newCurrentId=face.diagnosticId();if(!face.validResource())validCurrent=false;}}
+        if(incompleteCurrentCount< -1||incompleteCurrentCount>TlvView.MAX_FIELDS-faces.size()){fail("DELETE_LIST_LIMIT",null);return;}
+        if(!otherIdsRetained){idAbsent=false;versionAbsent=false;consecutiveAbsences=0;reason="DELETE_NON_TARGET_LIST_INCOMPLETE";return;}
+        idAbsent=true;versionAbsent=true;currentCount=Math.max(0,incompleteCurrentCount);newCurrentId=null;boolean validCurrent=incompleteCurrentCount==0;
+        String targetKey=Wire.resourceIdKey(id);
+        for(TlvView.Face face:faces){if(!Wire.observedFace(face)){fail("DELETE_LIST_INVALID",null);return;}if(targetKey.equals(Wire.resourceIdKey(face.id))){idAbsent=false;if(version.equals(face.version))versionAbsent=false;}if(FacePolicy.current(face)){currentCount++;newCurrentId=face.diagnosticId();if(!(face.validResource()||FacePolicy.observedEmptyVersion(face)))validCurrent=false;}}
+        if(targetIdObserved&&idAbsent){idAbsent=false;versionAbsent=false;consecutiveAbsences=0;reason="DELETE_TARGET_VERSION_UNCONFIRMED_ID_STILL_PRESENT";return;}
         if(!idAbsent){consecutiveAbsences=0;reason=versionAbsent?"DELETE_VERSION_ABSENT_BUT_ID_STILL_PRESENT":"DELETE_TARGET_STILL_LISTED";return;}
         if(wasCurrent&&(currentCount!=1||!validCurrent)){consecutiveAbsences=0;reason="DELETE_TARGET_ABSENT_WAIT_UNIQUE_VALID_CURRENT_MARKER";return;}
         consecutiveAbsences++;

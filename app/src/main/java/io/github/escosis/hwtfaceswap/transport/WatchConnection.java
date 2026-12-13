@@ -36,9 +36,11 @@ public final class WatchConnection implements LinkChannel.Listener {
     private final Context context;private final SecureStore store;private final SafeLog log;private final SecureRandom random=new SecureRandom();private final HandlerThread thread=new HandlerThread("gt7-protocol");private final Handler actor;
     private Listener listener;private LinkChannel channel;private FrameCodec.Decoder decoder=new FrameCodec.Decoder();private LinkCapabilities caps=new LinkCapabilities();private CryptoSession cipher;private IsoAuth iso;private LiteAuth lite;
     private LegacyBrHandshake legacyBr;
+    private LegacyGattProbe legacyGatt;
     private volatile WatchfaceSession watchfaceSession;
     // Local ingress fence only: a response buffered before its request cannot own the new phase.
-    private volatile long classicSendRevision;
+    private volatile long requestSendRevision;
+    private long modernListSent,legacyGattRequestSent;
     private final long[] classicControlSent = new long[7];
     private long classicFileInfoSent,classicFirstChunkSent;
     private volatile long epoch;private volatile boolean ready;private volatile String phase="IDLE";private volatile String address="";private String huaweiId="";private boolean ble,usedSavedKey;private byte[] selfId,pin,stored;private int rebindCount;private long deadline;private BroadcastReceiver bondReceiver;private long legacyCounter;
@@ -107,13 +109,20 @@ public final class WatchConnection implements LinkChannel.Listener {
     private void disconnectActor(){userStopped=true;autoRetry=0;long closingEpoch=epoch;closeLocal();epoch++;stage("IDLE",Tr.tr("连接已断开", "Connessione interrotta", "Connection lost", "Conexión perdida", "Connexion perdue", "Ligação perdida", "Conexão perdida", "Връзката е прекъсната", "Bağlantı koptu", "Verbindung getrennt", "Подключение потеряно"),0);if(listener!=null){listener.onPin(false,"");listener.onClosed(closingEpoch,"USER_DISCONNECTED");}}
     public void onOpen(long own,String name){actor.post(()->{if(own!=epoch||store.removals().blocked(address))return;try{try{deviceName=WristInitialization.boundedDeviceName(name);}catch(IOException ignored){deviceName="HUAWEI Watch";}log.deviceContext(deviceName,null);stage("LINK_PARAMS",Tr.tr("读取链路参数", "Lettura dei parametri del collegamento", "Reading link parameters", "Leyendo parámetros del enlace", "Lecture des paramètres de liaison", "A ler os parâmetros da ligação", "Lendo os parâmetros do link", "Четене на параметрите на връзката", "Bağlantı parametreleri okunuyor", "Verbindungsparameter werden gelesen", "Чтение параметров связи"),15000);sendPlain(1,1,LinkCapabilities.linkRequest());}catch(IOException e){fail(Core.code(e));}});}
     public void onFailure(long own,String error){actor.post(()->{if(own==epoch&&!store.removals().blocked(address))fail(error);});}
-    public void onBytes(long own,byte[] bytes){final long ingress=classicSendRevision;final byte[] data=bytes.clone();actor.post(()->{if(own!=epoch||store.removals().blocked(address))return;try{int before=decoder.errors();List<FrameCodec.Packet> packets=decoder.receive(data,SystemClock.elapsedRealtime(),ingress);if(decoder.errors()!=before)log.record("FRAME_INVALID","reason="+decoder.lastError()+" count="+decoder.errors());if(decoder.errors()>16)throw new Core.Fault("TOO_MANY_INVALID_FRAMES");for(FrameCodec.Packet p:packets){if(own!=epoch)return;byte[] body=p.body();
-                 if(legacyBr!=null){
+    public void onBytes(long own,byte[] bytes){final long ingress=requestSendRevision;final byte[] data=bytes.clone();actor.post(()->{if(own!=epoch||store.removals().blocked(address))return;try{int before=decoder.errors();List<FrameCodec.Packet> packets=decoder.receive(data,SystemClock.elapsedRealtime(),ingress);if(decoder.errors()!=before)log.record("FRAME_INVALID","reason="+decoder.lastError()+" count="+decoder.errors());if(decoder.errors()>16)throw new Core.Fault("TOO_MANY_INVALID_FRAMES");for(FrameCodec.Packet p:packets){if(own!=epoch)return;byte[] body=p.body();
+                 if(legacyGatt!=null){
+                      handleLegacyGatt(own,p.ingressStamp,p.service,p.command,body);
+                      continue;
+                  }
+                  if(legacyBr!=null){
                      if(legacyBr.ready(own))handleClassicWatchface(own,p.ingressStamp,p.service,p.command,body);
                      else handleLegacyBr(own,p.service,p.command,body);
                      continue;
                  }
                  boolean expected=expectedAuthPacket(p.service,p.command),business=watchfacesReady()&&knownBusinessPacket(p.service,p.command);
+                 if(business&&p.service==0x27&&p.command==2&&p.ingressStamp<modernListSent){
+                     log.record("MODERN_LIST_BEFORE_REQUEST_IGNORED","coalesced_or_fragmented=true no_wire_nonce=true");continue;
+                 }
                 if(!expected&&!business){logUnhandled(p.service,p.command,body);if(ready&&listener!=null)listener.onPacket(own,p.service,p.command,body,false);continue;}
                 boolean encrypted;try{encrypted=CryptoSession.wrapped(body);}catch(IOException e){
                     if(expected){
@@ -166,7 +175,13 @@ public final class WatchConnection implements LinkChannel.Listener {
     private static boolean knownBusinessPacket(int service,int command){return Wire.businessPacket(service,command);}
     private static String safeNumberObservation(List<TlvView.Part> fields,int tag){try{return String.valueOf(Wire.number(fields,tag));}catch(IOException ignored){return "invalid";}}
     private void handle(long own,int service,int command,byte[] body,List<TlvView.Part> fields,boolean encrypted)throws IOException{
-        if(service==1&&command==1&&phase.equals("LINK_PARAMS")){caps.parseLink(body);stage("DEVICE_STATUS",Tr.tr("读取预认证状态", "Lettura dello stato di pre-autenticazione", "Reading pre-authentication state", "Leyendo el estado de preautenticación", "Lecture de l'état de pré-authentification", "A ler o estado de pré-autenticação", "Lendo o status de pré-autenticação", "Четене на състоянието на предварителното удостоверяване", "Ön kimlik doğrulama durumu okunuyor", "Status der Vorauthentifizierung wird gelesen", "Чтение состояния предварительной аутентификации"),15000);sendPlain(1,0x16,Core.tlv(1,new byte[0]));return;}
+        if(service==1&&command==1&&phase.equals("LINK_PARAMS")){
+            caps.parseLink(body);
+            log.record("LINK_AUTH_PROFILE","transport="+(ble?"gatt":"rfcomm_secure")+" "+caps.authenticationProfileSummary());
+            if(ble&&caps.authMode==0){startLegacyGatt(own);return;}
+            stage("DEVICE_STATUS",Tr.tr("读取预认证状态", "Lettura dello stato di pre-autenticazione", "Reading pre-authentication state", "Leyendo el estado de preautenticación", "Lecture de l'état de pré-authentification", "A ler o estado de pré-autenticação", "Lendo o status de pré-autenticação", "Четене на състоянието на предварителното удостоверяване", "Ön kimlik doğrulama durumu okunuyor", "Status der Vorauthentifizierung wird gelesen", "Чтение состояния предварительной аутентификации"),15000);
+            sendPlain(1,0x16,Core.tlv(1,new byte[0]));return;
+        }
         if(service==1&&command==0x16&&phase.equals("DEVICE_STATUS")){
             Long error=Wire.number(fields,0x7f),observed=Wire.number(fields,1);
             long status=DeviceStatusPolicy.status(observed);
@@ -216,6 +231,46 @@ public final class WatchConnection implements LinkChannel.Listener {
         }
         if(sessionVerified&&service==initService&&command==initCommand){handleInitReply(body,fields);return;}
         if(ready&&listener!=null)listener.onPacket(epoch,service,command,body,encrypted);
+    }
+    private void startLegacyGatt(long own)throws IOException{
+        if(!(channel instanceof GattChannel)||own!=epoch)throw new Core.Fault("LEGACY_GATT_LINK_UNSUPPORTED");
+        LegacyGattProbe probe=new LegacyGattProbe(own,caps);legacyGatt=probe;
+        byte[] request=probe.start(random);
+        log.record("LEGACY_GATT_SELECTED","version="+probe.version()+" status_request_skipped=true probe_only=true");
+        sendLegacyGatt(own,probe,request);
+    }
+    private void sendLegacyGatt(long own,LegacyGattProbe probe,byte[] request)throws IOException{
+        try{
+            if(own!=epoch||legacyGatt!=probe)return;
+            LegacyGattProbe.Phase next=probe.phase();
+            if(!(channel instanceof GattChannel)||!probe.expects(own,LegacyGattProbe.SERVICE,next.command))throw new Core.Fault("LEGACY_GATT_PHASE_INVALID");
+            stage(next.name(),next==LegacyGattProbe.Phase.LEGACY_GATT_AUTH?Tr.tr("验证旧式 BLE 对端应答", "Verifica della risposta del dispositivo remoto BLE legacy", "Verifying legacy BLE peer response", "Verificando la respuesta del otro extremo BLE antiguo", "Vérification de la réponse du pair BLE ancien", "A verificar a resposta do par BLE antigo", "Verificando a resposta do par BLE antigo", "Проверка на отговора на отсрещната страна по BLE от стар тип", "Eski tip BLE karşı taraf yanıtı kontrol ediliyor", "Antwort der Legacy-BLE-Gegenstelle wird geprüft", "Проверка ответа устаревшего BLE-узла"):Tr.tr("只读取旧式 BLE 绑定状态", "Sola lettura dello stato di associazione BLE legacy", "Reading legacy BLE binding status only", "Solo leyendo el estado de vinculación BLE antiguo", "Lecture seule de l'état de liaison BLE ancien", "Apenas a ler o estado de associação BLE antigo", "Apenas lendo o status de vinculação BLE antigo", "Само четене на състоянието на BLE обвързването от стар тип", "Yalnızca eski tip BLE bağlama durumu okunuyor", "Nur Legacy-BLE-Bindungsstatus wird gelesen", "Только чтение состояния устаревшей BLE-привязки"),15000);
+            if(own!=epoch||legacyGatt!=probe)return;
+            legacyGattRequestSent=requestSendRevision+1;requestSendRevision=legacyGattRequestSent;
+            sendPlain(LegacyGattProbe.SERVICE,next.command,request);
+        }finally{Arrays.fill(request,(byte)0);}
+    }
+    private void handleLegacyGatt(long own,long ingress,int service,int command,byte[] body)throws IOException{
+        LegacyGattProbe probe=legacyGatt;
+        if(!(channel instanceof GattChannel)||!probe.expects(own,service,command)||legacyGattRequestSent==0||ingress<legacyGattRequestSent){
+            log.packet(true,service,command,body.length,null,false,"envelope_checked=false dispatch=legacy_gatt_unowned_dropped");return;
+        }
+        List<TlvView.Part> fields=TlvView.decode(body);
+        log.packet(true,service,command,body.length,fields,false,"dispatch=legacy_gatt_probe");
+        if(probe.phase()==LegacyGattProbe.Phase.LEGACY_GATT_AUTH){
+            probe.verifyPeer(own,fields);
+            Arrays.fill(caps.serverNonce,(byte)0);caps.serverNonce=null;
+            log.record("LEGACY_GATT_PEER_PROOF_VERIFIED","version="+probe.version()+" binding_verified=false app_session_verified=false");
+            String local=store.virtualMac(address).replace(":","");
+            if(!local.matches("[0-9A-Fa-f]{12}"))throw new Core.Fault("LEGACY_GATT_LOCAL_ID_INVALID");
+            sendLegacyGatt(own,probe,probe.bindingQuery(own,local.substring(6)));
+        }else{
+            log.record("LEGACY_GATT_BIND_STATUS_OBSERVED","status="+safeNumberObservation(fields,1)+" info="+safeNumberObservation(fields,2)+
+                    " binding_protocol="+safeNumberObservation(fields,4)+" error="+safeNumberObservation(fields,0x7f)+
+                    " write_binding=false app_session_verified=false");
+            // Do not turn a remote bind flag into evidence that this app owns the binding.
+            fail(probe.observeBinding(own,fields));
+        }
     }
     private boolean secureBondedRfcomm()throws IOException{
         try{return channel instanceof RfcommChannel&&((RfcommChannel)channel).isSecureBonded();}
@@ -296,12 +351,12 @@ public final class WatchConnection implements LinkChannel.Listener {
         return required>0&&ingress>=required;
     }
     private void markClassicRequest(int service,int command){
-        long revision=classicSendRevision+1;
+        long revision=requestSendRevision+1;
         if(service==0x27&&command!=5)classicControlSent[command]=revision;
         else if(service==FileTransfer.SERVICE&&command==2){classicFileInfoSent=revision;classicFirstChunkSent=0;}
         else if(service==FileTransfer.SERVICE&&command==6&&classicFirstChunkSent==0)classicFirstChunkSent=revision;
         else return;
-        classicSendRevision=revision;
+        requestSendRevision=revision;
     }
     /** 名称、固件、序列号、型号独立校验；只在同一已验证连接完成初始化后公开。 */
     private void observeProductInfo(long own,List<TlvView.Part> fields){
@@ -351,10 +406,10 @@ public final class WatchConnection implements LinkChannel.Listener {
         // 先识别错误字段和控制回执，再解析 01 字段正文。
         // 在认证封装层规范合法结束字节，认证证明校验仍由原状态机完成。
         try(IsoReplyHandler.Result reply=IsoReplyHandler.apply(iso,fields)) {
-        if(reply.kind==IsoReplyHandler.Kind.PEER_REJECTED){peerRejected();return;}
+        if(reply.kind==IsoReplyHandler.Kind.PEER_REJECTED){log.record("ISO_PEER_ERROR","error_code="+reply.peerCode+" header_reject=true saved_key="+usedSavedKey+" operation="+iso.operation()+" stage="+iso.expectedStage()+" no_secret_logged=true");peerRejected();return;}
         if(reply.kind==IsoReplyHandler.Kind.CONTROL_COMPLETION){log.record("ISO_CONTROL_COMPLETION","operation="+iso.operation()+" tag1_json_parsed=false initialized=false");byte[] candidate=reply.candidate();if(candidate==null){byte[] learned=store.authKey(address);if(learned==null)throw new Core.Fault("ISO_PAIR_SECRET_NOT_STORED");try{startIso(false,learned);}finally{Arrays.fill(learned,(byte)0);}}else{try{activateCandidate(candidate);}finally{Arrays.fill(candidate,(byte)0);}}return;}
         saveLearnedSecret();stage("ISO_AUTH",Tr.tr("验证 ISO 阶段 ", "Verifica fase ISO", "Verifying ISO stage", "Verificando la fase ISO", "Vérification de l'étape ISO", "A verificar a fase ISO", "Verificando a fase ISO", "Проверка на етап ISO", "ISO aşaması doğrulanıyor", "ISO-Phase wird geprüft", "Проверка этапа ISO")+iso.expectedStage(),15000);if(reply.next!=null)sendPlain(1,0x28,iso.requestTlv(reply.next));
-        }catch(IsoAuth.PeerError e){saveLearnedSecret();peerRejected();}catch(IOException e){saveLearnedSecret();throw e;}
+        }catch(IsoAuth.PeerError e){saveLearnedSecret();log.record("ISO_PEER_ERROR","error_code="+e.errorCode+" saved_key="+usedSavedKey+" operation="+iso.operation()+" stage="+iso.expectedStage()+" no_secret_logged=true");peerRejected();}catch(IOException e){saveLearnedSecret();throw e;}
     }
     private void saveLearnedSecret()throws IOException{if(iso==null)return;byte[] learned=iso.learnedSecret();if(learned!=null)try{store.saveAuthKey(address,learned);}finally{Arrays.fill(learned,(byte)0);}}
     private void peerRejected()throws IOException{if(iso.operation()==2&&usedSavedKey&&rebindCount==0){stage("REBIND_CONFIRM",Tr.tr("设备拒绝已存协议凭据，可重新绑定", "Il dispositivo ha rifiutato le credenziali di protocollo salvate; è possibile riassociare", "The device rejected the saved protocol credentials; you can re-bind", "El dispositivo rechazó las credenciales de protocolo guardadas; puedes volver a vincular", "L'appareil a refusé les identifiants de protocole enregistrés ; vous pouvez réassocier", "O dispositivo recusou as credenciais de protocolo guardadas; pode voltar a associar", "O dispositivo recusou as credenciais de protocolo salvas; você pode vincular de novo", "Устройството отказа запазените данни за протокола; можете да обвържете наново", "Cihaz kayıtlı protokol bilgilerini reddetti; yeniden bağlayabilirsiniz", "Das Gerät hat die gespeicherten Protokolldaten abgelehnt; du kannst neu binden", "Устройство отклонило сохранённые данные протокола; можно привязать заново"),120000);if(listener!=null)listener.onRebind(Tr.tr("设备拒绝保存的协议密钥。重新绑定可能改变手表与其他应用的连接关系，是否继续？", "Il dispositivo ha rifiutato la chiave di protocollo salvata. La riassociazione potrebbe cambiare il modo in cui il watch si collega ad altre app. Continuare?", "The device rejected the saved protocol key. Re-binding may change how the watch connects to other apps. Continue?", "El dispositivo rechazó la clave de protocolo guardada. Volver a vincular puede cambiar cómo se conecta el reloj con otras apps. ¿Continuar?", "L'appareil a refusé la clé de protocole enregistrée. La réassociation peut changer la façon dont la montre se connecte aux autres apps. Continuer ?", "O dispositivo recusou a chave de protocolo guardada. Voltar a associar pode mudar a forma como o relógio se liga a outras apps. Continuar?", "O dispositivo recusou a chave de protocolo salva. Vincular de novo pode mudar a forma como o relógio se conecta a outros apps. Continuar?", "Устройството отказа запазения ключ на протокола. Новото обвързване може да промени начина, по който часовникът се свързва с други приложения. Продължаване?", "Cihaz kayıtlı protokol anahtarını reddetti. Yeniden bağlama, saatin diğer uygulamalara bağlanma şeklini değiştirebilir. Devam edilsin mi?", "Das Gerät hat den gespeicherten Protokollschlüssel abgelehnt. Das Neubinden kann ändern, wie sich die Uhr mit anderen Apps verbindet. Fortfahren?", "Устройство отклонило сохранённый ключ протокола. Повторная привязка может изменить подключение часов к другим приложениям. Продолжить?"));}else throw new Core.Fault("ISO_PEER_ERROR");}
@@ -474,6 +529,9 @@ public final class WatchConnection implements LinkChannel.Listener {
             catch(SecurityException e){throw new Core.Fault("BLUETOOTH_PERMISSION_REQUIRED");}
         }else{
             log.packet(false,service,command,body.length,fields,encrypt);
+            if(encrypt&&service==0x27&&command==2){
+                modernListSent=requestSendRevision+1;requestSendRevision=modernListSent;
+            }
             channel.send(frames,caps.mtu,caps.intervalMs);
         }
     }
@@ -529,5 +587,5 @@ public final class WatchConnection implements LinkChannel.Listener {
             try{open(false);}catch(SecurityException e){fail("BLUETOOTH_PERMISSION_REQUIRED");}catch(IOException e){fail(Core.code(e));}
         },delay);
     }
-    private void closeLocal(){unregisterBond();ready=false;watchfaceSession=null;Arrays.fill(classicControlSent,0);classicFileInfoSent=classicFirstChunkSent=0;sessionVerified=false;initService=initCommand=nextInit=-1;auxiliaryPending.clear();telemetry=null;observedFirmware=publishedFirmware=observedModel=publishedModel=null;stageSerial++;if(channel!=null)channel.close();channel=null;if(cipher!=null)cipher.close();cipher=null;if(iso!=null)iso.close();iso=null;if(lite!=null)lite.close();lite=null;if(legacyBr!=null)legacyBr.close();legacyBr=null;for(byte[] b:new byte[][]{stored,selfId,pin,caps.serverNonce})if(b!=null)Arrays.fill(b,(byte)0);stored=null;selfId=null;pin=null;caps.serverNonce=null;decoder.clear();}
+    private void closeLocal(){unregisterBond();ready=false;watchfaceSession=null;Arrays.fill(classicControlSent,0);classicFileInfoSent=classicFirstChunkSent=modernListSent=legacyGattRequestSent=0;sessionVerified=false;initService=initCommand=nextInit=-1;auxiliaryPending.clear();telemetry=null;observedFirmware=publishedFirmware=observedModel=publishedModel=null;stageSerial++;if(channel!=null)channel.close();channel=null;if(cipher!=null)cipher.close();cipher=null;if(iso!=null)iso.close();iso=null;if(lite!=null)lite.close();lite=null;if(legacyBr!=null)legacyBr.close();legacyBr=null;if(legacyGatt!=null)legacyGatt.close();legacyGatt=null;for(byte[] b:new byte[][]{stored,selfId,pin,caps.serverNonce})if(b!=null)Arrays.fill(b,(byte)0);stored=null;selfId=null;pin=null;caps.serverNonce=null;decoder.clear();}
 }

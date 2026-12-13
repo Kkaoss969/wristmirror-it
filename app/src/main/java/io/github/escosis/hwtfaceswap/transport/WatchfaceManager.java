@@ -107,6 +107,8 @@ public final class WatchfaceManager {
     private volatile List<TlvView.Face> latest=Collections.emptyList();
     private final Map<String,String> names=new HashMap<>();
     private long listAt,listEpoch,serial;
+    private boolean listComplete;
+    private Set<String> occupiedIds=Collections.emptySet();
     private long parametersRequestedEpoch = -1;
     private long classicParametersPendingEpoch = -1;
     private Query query;
@@ -119,26 +121,29 @@ public final class WatchfaceManager {
     private volatile long reconnectEpoch=-1;
     public boolean reconnectRequired(long expectedEpoch){return reconnectEpoch==expectedEpoch;}
     private static final class ListObservation {
-        final long at,epoch; final boolean usable;
-        ListObservation(long at,long epoch,boolean usable){this.at=at;this.epoch=epoch;this.usable=usable;}
+        final long at,epoch; final boolean usable,complete;
+        final Set<String> occupiedIds;
+        ListObservation(long at,long epoch,boolean usable,boolean complete,Set<String> occupiedIds){this.at=at;this.epoch=epoch;this.usable=usable;this.complete=complete;this.occupiedIds=occupiedIds;}
     }
-    private volatile ListObservation observation=new ListObservation(0,0,false);
+    private volatile ListObservation observation=new ListObservation(0,0,false,false,Collections.emptySet());
     public WatchfaceManager(WatchConnection connection,SafeLog log){this.connection=connection;this.log=log;}
     public void setListener(Listener listener){this.listener=listener;}
     public boolean busy(){return busy||preDelete!=null;}
     public List<TlvView.Face> faces(){return latest;}
     /** 界面读取已发布的不可变观察值，不直接访问串行执行器的可变查询状态。 */
-    public boolean replacementListFresh(long expectedEpoch){
-        ListObservation o=observation;long age=SystemClock.elapsedRealtime()-o.at;
-        return o.usable&&o.at!=0&&o.epoch==expectedEpoch&&connection.epoch()==expectedEpoch&&connection.watchfacesReady()&&age>=0&&age<=REPLACEMENT_LIST_AGE;
+    private boolean fresh(ListObservation o,long expectedEpoch,long maxAge){
+        long age=SystemClock.elapsedRealtime()-o.at;
+        return o.usable&&o.at!=0&&o.epoch==expectedEpoch&&connection.epoch()==expectedEpoch&&connection.watchfacesReady()&&!reconnectRequired(expectedEpoch)&&age>=0&&age<=maxAge;
     }
-    /** 删除确认仍使用独立三十秒观察值；不因共用展示会话扩大原协议前检窗口。 */
-    public boolean deletionListFresh(long expectedEpoch){
-        ListObservation o=observation;long age=SystemClock.elapsedRealtime()-o.at;
-        return o.usable&&o.at!=0&&o.epoch==expectedEpoch&&connection.epoch()==expectedEpoch&&connection.watchfacesReady()&&age>=0&&age<=DELETE_LIST_AGE;
-    }
+    public boolean replacementListFresh(long expectedEpoch){return fresh(observation,expectedEpoch,REPLACEMENT_LIST_AGE);}
+    /** 删除确认仍使用独立三十秒观察值。 */
+    public boolean deletionListFresh(long expectedEpoch){return fresh(observation,expectedEpoch,DELETE_LIST_AGE);}
+    public boolean activationListFresh(long expectedEpoch){return replacementListFresh(expectedEpoch);}
+    public boolean inventoryComplete(long expectedEpoch){ListObservation o=observation;return o.complete&&fresh(o,expectedEpoch,REPLACEMENT_LIST_AGE);}
+    /** null 表示不能分配 ID；空集合仅表示已收到可核对的空列表。 */
+    public Set<String> occupiedFaceIds(long expectedEpoch){ListObservation o=observation;return fresh(o,expectedEpoch,REPLACEMENT_LIST_AGE)?o.occupiedIds:null;}
     private abstract static class Op {
-        final String id,version; final long epoch,started=SystemClock.elapsedRealtime();long finished;int listQueries;
+        final String id,version; final long epoch,started=SystemClock.elapsedRealtime();long finished;int listQueries;boolean encryptedProof;
         Op(String i,String v,long e){id=i;version=v;epoch=e;}
         boolean matches(String i,String v){return id.equals(i)&&version.equals(v);}
         String diagnosticId(){return id;}
@@ -159,9 +164,9 @@ public final class WatchfaceManager {
     }
     private static final class Delete extends Op {
         final DeletionState state;final Set<String> otherIds;final DeletionRequest request;
-        Delete(TlvView.Face f,List<TlvView.Face> all,long epoch,DeletionRequest request)throws IOException{
-            super(f.id,f.version,epoch);state=new DeletionState(f.id,f.version,FacePolicy.current(f));this.request=request;
-            Set<String> ids=new HashSet<>();for(TlvView.Face x:all)if(!f.id.equals(x.id))ids.add(x.id);otherIds=ids;
+        Delete(TlvView.Face f,Set<String> allIds,long epoch,DeletionRequest request)throws IOException{
+            super(f.id,f.version,epoch);state=new DeletionState(f);this.request=request;
+            otherIds=new HashSet<>(allIds);otherIds.remove(Wire.resourceIdKey(f.id));
         }
     }
     private static final class Activate extends Op {
@@ -198,7 +203,7 @@ public final class WatchfaceManager {
         if(epoch!=connection.epoch()||!connection.watchfacesReady())return;
         if(active!=null){if(active.epoch==epoch)return;retire(active,"CONNECTION_REPLACED");}
         preparationFailed(preDelete,"DELETE_CONNECTION_CHANGED",false);
-        cancelNames();summaryOwner=null;shownReplacementRequest=null;shownDeletionRequest=null;shownActivationRequest=null;reconnectEpoch=-1;latest=Collections.emptyList();names.clear();listAt=0;listEpoch=epoch;query=null;preDelete=null;busy=false;classicParametersPendingEpoch=-1;refreshActor();
+        cancelNames();summaryOwner=null;shownReplacementRequest=null;shownDeletionRequest=null;shownActivationRequest=null;reconnectEpoch=-1;latest=Collections.emptyList();names.clear();occupiedIds=Collections.emptySet();listComplete=false;listAt=0;listEpoch=epoch;query=null;preDelete=null;busy=false;classicParametersPendingEpoch=-1;refreshActor();
     });}
     public void closed(long closedEpoch,String reason){connection.execute(()->{
         if(namesRun!=null&&namesRun.epoch==closedEpoch)cancelNames();
@@ -245,7 +250,7 @@ public final class WatchfaceManager {
     private void publishFaces(){
         long own=connection.epoch(),age=SystemClock.elapsedRealtime()-listAt;
         boolean fresh=listAt!=0&&listEpoch==own&&age>=0&&age<=REPLACEMENT_LIST_AGE&&query==null&&connection.watchfacesReady()&&!reconnectRequired(own);
-        observation=new ListObservation(listAt,listEpoch,fresh);
+        observation=new ListObservation(listAt,listEpoch,fresh,listComplete,occupiedIds);
         if(listener!=null){
             listener.onRefreshing(query!=null&&query.epoch==own,own);
             boolean sameSession=listEpoch==own;
@@ -286,21 +291,29 @@ public final class WatchfaceManager {
             if(listener!=null){listener.onActivationOperation(request.identity,"PRECHECK_FAILED",code,false,true);listener.onActivationError(request.identity,code);}
         }else if(listener!=null)listener.onActivationRequestFinished(request.identity,"PRECHECK_FAILED",code,true);
     }
-    private void validate(TlvView.Face face,long epoch,long maxAge,boolean strictObservation)throws IOException{
-        validate(face,epoch,maxAge,strictObservation,false);
+    private enum TargetAction {
+        REPLACE, DELETE, ACTIVATE;
+        boolean supports(TlvView.Face face){
+            return this==ACTIVATE?FacePolicy.canActivate(face):this==DELETE?FacePolicy.canDelete(face):FacePolicy.eligible(face);
+        }
     }
-    /** activation=true 只供 beginActivation；覆盖、删除与删除前检仍使用 eligible。 */
-    private void validate(TlvView.Face face,long epoch,long maxAge,boolean strictObservation,boolean activation)throws IOException{
+    private void validate(TlvView.Face face,long epoch,long maxAge,boolean strictObservation,TargetAction action)throws IOException{
         if(!connection.watchfacesReady()||connection.epoch()!=epoch)throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
         if(reconnectRequired(epoch))throw new Core.Fault("RECONNECT_AFTER_UNCERTAIN_FILE_RESULT");
-        if(!(activation?FacePolicy.canActivate(face):FacePolicy.eligible(face)))throw new Core.Fault(activation?"SELECT_EXISTING_ACTIVATABLE_FACE":"SELECT_EXISTING_ORDINARY_FACE");
+        if(face!=null&&face.emptyVersionObserved){
+            if(action==TargetAction.REPLACE)throw new Core.Fault("REPLACEMENT_BASELINE_VERSION_REQUIRED");
+            if(connection.classicWatchfaceSession())throw new Core.Fault("EMPTY_VERSION_REQUIRES_VERIFIED_MODERN_LIST");
+        }
+        if(!action.supports(face))throw new Core.Fault(action==TargetAction.ACTIVATE?"SELECT_EXISTING_ACTIVATABLE_FACE":
+                action==TargetAction.DELETE?"SELECT_EXISTING_DELETABLE_FACE":"SELECT_EXISTING_ORDINARY_FACE");
         long age=SystemClock.elapsedRealtime()-listAt;
         if(listAt==0||listEpoch!=epoch||age<0||age>maxAge||query!=null)throw new Core.Fault("FRESH_DEVICE_LIST_REQUIRED");
-        int count=0;
-        for(TlvView.Face x:latest)if(face.id.equals(x.id)){
+        int count=0;String key=Wire.resourceIdKey(face.id);
+        for(TlvView.Face x:latest)if(key.equals(Wire.resourceIdKey(x.id))){
             count++;
-            // 普通表盘的正在使用位变化（4 与 5 互换）不改变旧替换入口的目标身份。
-            if(!face.version.equals(x.version)||!(activation?FacePolicy.canActivate(x):FacePolicy.eligible(x))||(strictObservation&&(!Objects.equals(face.type,x.type)||!Objects.equals(face.expandType,x.expandType))))throw new Core.Fault("SELECTED_FACE_CHANGED");
+            // 归一化仅供冲突检测；实际目标的 ID、版本及观测来源仍须原样相同。
+            if(!face.id.equals(x.id)||!face.version.equals(x.version)||face.emptyVersionObserved!=x.emptyVersionObserved||
+                    !action.supports(x)||(strictObservation&&(!Objects.equals(face.type,x.type)||!Objects.equals(face.expandType,x.expandType))))throw new Core.Fault("SELECTED_FACE_CHANGED");
         }
         if(count!=1)throw new Core.Fault("SELECTED_ID_NOT_UNIQUE");
     }
@@ -316,7 +329,7 @@ public final class WatchfaceManager {
             if(reconnectRequired(connection.epoch())){replacementRequestFinished(request,"PRECHECK_FAILED","RECONNECT_AFTER_UNCERTAIN_FILE_RESULT");return;}
             try{
                 if(face==null||request.identity.epoch!=epoch||!Objects.equals(request.identity.id,face.id)||!Objects.equals(request.identity.version,version))throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
-                validate(face,epoch,REPLACEMENT_LIST_AGE,false);
+                validate(face,epoch,REPLACEMENT_LIST_AGE,false,TargetAction.REPLACE);
                 if(!Objects.equals(version,VersionPolicy.next(face.id,face.version,latest)))throw new Core.Fault("VERSION_CHANGED");
                 log.record("REPLACE_CONFIRM_ACCEPTED","id="+face.id+" baseline="+face.version+" version="+version+" list_age_ms="+(SystemClock.elapsedRealtime()-listAt)+" replacement_limit_ms="+REPLACEMENT_LIST_AGE);
                 // 确认前已在文件线程校验并冻结，串行连接执行器不重复计算全文件摘要。
@@ -347,9 +360,9 @@ public final class WatchfaceManager {
                 long listAge=SystemClock.elapsedRealtime()-listAt;
                 if(listAt==0||listEpoch!=epoch||listAge<0||listAge>REPLACEMENT_LIST_AGE||query!=null)throw new Core.Fault("FRESH_DEVICE_LIST_REQUIRED");
                 if(!identity.id.matches("[0-9]{9}")||!"1.0.0".equals(identity.version))throw new Core.Fault("DIRECT_HWT_FILENAME_CONTRACT_INVALID");
+                if(occupiedIds.contains(Wire.resourceIdKey(identity.id)))throw new Core.Fault("DIRECT_HWT_ID_ALREADY_INSTALLED");
                 if(source==null||source.file==null||!source.file.isFile()||source.file.length()!=source.size||
                         source.source==null||!source.source.matchesPayload(source))throw new Core.Fault("DIRECT_PAYLOAD_SNAPSHOT_REQUIRED");
-                for(TlvView.Face f:latest)if(identity.id.replaceFirst("^0+(?!$)","").equals(f.id.replaceFirst("^0+(?!$)","")))throw new Core.Fault("DIRECT_HWT_ID_ALREADY_INSTALLED");
                 Replace op=new Replace(identity.id,identity.version,source,epoch,request);start(op);
                 op.file=new FileTransfer(op.id,op.version,source,FileTransfer.Route.DIRECT_INSTALL);
                 connection.sendFile(2,op.file.metadataBody(),true);
@@ -383,7 +396,7 @@ public final class WatchfaceManager {
         try{
             if(!connection.watchfacesReady()||connection.epoch()!=p.epoch)throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
             if(reconnectRequired(p.epoch))throw new Core.Fault("RECONNECT_AFTER_UNCERTAIN_FILE_RESULT");
-            if(p.callback!=null)validate(p.requested,p.epoch,REPLACEMENT_LIST_AGE,true);
+            if(p.callback!=null)validate(p.requested,p.epoch,REPLACEMENT_LIST_AGE,true,TargetAction.DELETE);
             preDelete=p;listAt=0;requestList(null);
         }catch(Exception e){
             String code=e instanceof SecurityException?"BLUETOOTH_PERMISSION_REQUIRED":Core.code(e);
@@ -403,9 +416,10 @@ public final class WatchfaceManager {
             try{
                 DeletionIdentity identity=request.identity;
                 if(face==null||identity.epoch!=epoch||!Objects.equals(identity.id,face.id)||!Objects.equals(identity.version,face.version))throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
-                validate(face,epoch,DELETE_LIST_AGE,true);
+                validate(face,epoch,DELETE_LIST_AGE,true,TargetAction.DELETE);
                 for(Op old:history)if(old instanceof Delete&&old.epoch==epoch&&old.matches(face.id,face.version)&&old.finished!=0&&SystemClock.elapsedRealtime()-old.finished<=POST_TIMEOUT)throw new Core.Fault("RECENT_SAME_DELETE_WAIT_OR_RECONNECT");
-                Delete d=new Delete(face,latest,epoch,request);start(d);connection.sendControl(0x27,3,Wire.deletion(d.id,d.version));show(d);timer(d);
+                byte[] command=Wire.deletion(face);
+                Delete d=new Delete(face,occupiedIds,epoch,request);start(d);connection.sendControl(0x27,3,command);show(d);timer(d);
             }catch(Exception e){
                 String code=e instanceof SecurityException?"BLUETOOTH_PERMISSION_REQUIRED":Core.code(e);
                 Op op=active;
@@ -423,7 +437,7 @@ public final class WatchfaceManager {
             try{
                 ActivationIdentity identity=request.identity;
                 if(face==null||identity.epoch!=epoch||!Objects.equals(identity.id,face.id)||!Objects.equals(identity.version,face.version))throw new Core.Fault("SELECTED_CONNECTION_CHANGED");
-                validate(face,epoch,REPLACEMENT_LIST_AGE,true,true);
+                validate(face,epoch,REPLACEMENT_LIST_AGE,true,TargetAction.ACTIVATE);
                 if(face.extendedIdBytes>0&&connection.classicWatchfaceSession())throw new Core.Fault("SELECT_EXISTING_ACTIVATABLE_FACE");
                 byte[] command=Wire.activation(face);
                 Activate a=new Activate(face,epoch,request);start(a);
@@ -437,6 +451,7 @@ public final class WatchfaceManager {
     }
     private static Object owner(Op op){return op instanceof Replace?((Replace)op).request:op instanceof Delete?((Delete)op).request:((Activate)op).request;}
     private void start(Op op){
+        op.encryptedProof=!listComplete&&!connection.classicWatchfaceSession();
         precheckFailure=false;active=op;last=op;busy=true;summaryOwner=owner(op);
         shownReplacementRequest=op instanceof Replace?((Replace)op).request:null;
         shownDeletionRequest=op instanceof Delete?((Delete)op).request:null;
@@ -519,6 +534,9 @@ public final class WatchfaceManager {
     public void packet(long epoch,int service,int command,byte[] body,boolean encrypted){
         if(epoch!=connection.epoch()||!connection.watchfacesReady())return;Op op=active;if(op!=null&&op.epoch!=epoch)return;
         boolean classic=connection.classicWatchfaceSession();if(classic&&(encrypted||!expectsClassicPacket(epoch,service,command)))return;
+        if(op!=null&&op.encryptedProof&&!encrypted&&(service==0x27&&(command==2||command==3||command==5)||service==0x28&&command!=6)){
+            log.record("PARTIAL_INVENTORY_REPLY_IGNORED","service="+service+" command="+command+" encrypted=false");return;
+        }
         boolean owned=false;List<TlvView.Part> observedFields=null;String fileStage=null;
         try{
             if(service==0x28){
@@ -582,7 +600,15 @@ public final class WatchfaceManager {
                 log.record("ACTIVATE_EXTENDED_REPLY_IGNORED","command="+command+" encrypted="+encrypted+
                         " owned=false exact_echo=false tags="+TlvView.tags(fields));return;
             }
-            String id=exact==null?Wire.text(fields,1):exact.id,version=exact==null?Wire.text(fields,2):exact.version;
+            String id=exact==null?Wire.text(fields,1):exact.id,version;
+            boolean emptyVersionOp=op!=null&&op.version.isEmpty();
+            if(emptyVersionOp){
+                TlvView.Part observed=Wire.unique(fields,2);
+                if(classic||!encrypted||!op.id.equals(id)||observed==null||observed.value.length!=0){
+                    log.record("EMPTY_VERSION_REPLY_IGNORED","command="+command+" exact_empty_echo=false");return;
+                }
+                version="";
+            }else version=exact==null?Wire.text(fields,2):exact.version;
             owned=exact==null?op!=null&&op.matches(id,version):op==exact;
             boolean directReply=op instanceof Replace&&((Replace)op).direct(), wristReply=directReply&&!classic;
             if(wristReply&&command==3&&((Replace)op).directState.postIssued&&(id==null||id.equals(op.id))&&(version==null||version.equals(op.version)))owned=true;
@@ -591,7 +617,7 @@ public final class WatchfaceManager {
             Long value=wristReply?(command==3?directNeedObservation(fields):wristReportType(fields)):Wire.number(fields,command==3?4:3);
             if(!owned){late(id,version,command,error,value,fields,epoch);return;}
             if(command==5&&!wristReply&&value!=null&&value>Integer.MAX_VALUE)throw new Core.Fault("REPORT_VALUE_OVERFLOW");
-            if(classic){
+            if(classic||emptyVersionOp){
                 if(command==3){
                     Long echo=Wire.number(fields,3);
                     if(echo!=null&&echo!=(op instanceof Delete?2L:1L))return;
@@ -691,16 +717,26 @@ public final class WatchfaceManager {
         cancelNames();latest=faces;listEpoch=epoch;
         Set<String> listedKeys=new HashSet<>();for(TlvView.Face f:faces)if(f.extendedIdBytes==0)listedKeys.add(f.id+"_"+f.version);
         names.keySet().retainAll(listedKeys);
-        for(Wire.IncompleteFace entry:parsed.incompleteEntries)log.record("LIST_ENTRY_INCOMPLETE",entry.summary()+" excluded_from_targets=true no_guessed_key=true");
+        for(Wire.IncompleteFace entry:parsed.incompleteEntries)log.record("LIST_ENTRY_INCOMPLETE",entry.summary()+" version_guessed=false");
         boolean overlong=parsed.hasOverlongText();
-        if(overlong||(!parsed.complete()&&(classic||parsed.extendedIdRows>0))){
+        listComplete=parsed.complete()&&parsed.unknownEntries==0;
+        Set<String> ids=null;
+        if(listComplete){
+            Set<String> keys=new HashSet<>();for(TlvView.Face f:faces)keys.add(Wire.resourceIdKey(f.id));
+            ids=Collections.unmodifiableSet(keys);
+        }else if(!classic&&encrypted)ids=parsed.partialInventoryIds();
+        if(ids==null){
+            occupiedIds=Collections.emptySet();
             // 被隔离的异常身份不能用来判断 ID 未占用、目标不存在或写入已成功。
             log.record("LIST_INCOMPLETE","valid_entries="+faces.size()+" incomplete_entries="+parsed.incompleteEntries.size()+
                     " unknown_entries="+parsed.unknownEntries+" extended_id_rows="+parsed.extendedIdRows+" display_only=true overlong_text="+overlong);
             String code=overlong?"WIRE_FACE_LIST_OVERLONG_TEXT":classic?"WIRE_CLASSIC_LIST_INCOMPLETE":"WIRE_FACE_LIST_INCOMPLETE_READ_ONLY";
             rejectListObservation(q,code,false);
+            if(active==null)requestNames();
             return;
         }
+        // All IDs are accounted for; unversioned rows reserve identity without supplying a version.
+        occupiedIds=ids;
         query=null;listAt=SystemClock.elapsedRealtime();
         publishFaces();expireObservation(faces,listAt,epoch);
         log.record("RESOURCE_LIST","entries="+faces.size()+" serial="+q.serial+" generation="+q.generation+
@@ -709,19 +745,20 @@ public final class WatchfaceManager {
             if(f.extendedIdBytes!=0)log.record("LIST_ENTRY_EXTENDED_ID","id_bytes="+f.extendedIdBytes+" type="+f.type+" current="+FacePolicy.current(f)+" activation_only=true exact_id_preserved=true id_not_logged=true");
             else log.record("LIST_ENTRY","id="+f.id+" version="+f.version+" type="+f.type+" expand="+f.expandType);
         }
-        if(!parsed.complete()){
-            // 维持现代连接对仅缺少字段的既有兼容行为。
+        if(!listComplete){
             log.record("LIST_INCOMPLETE","valid_entries="+faces.size()+" incomplete_entries="+parsed.incompleteEntries.size()+
-                    " known_rows_usable=true isolated_entries_never_targets=true connection_preserved=true");
+                    " all_ids_accounted=true complete_targets_usable=true incomplete_ids_reserved=true connection_preserved=true");
         }
         observeCompletedDirectList(parsed,epoch);
         if(q.preparation!=null&&preDelete==q.preparation){
             PreDelete p=q.preparation;preDelete=null;
             try{
                 if(p.epoch!=epoch)throw new Core.Fault("DELETE_CONNECTION_CHANGED");
-                TlvView.Face requested=null;int count=0;for(TlvView.Face f:faces)if(p.id.equals(f.id)){requested=f;count++;}
-                if(count!=1||requested==null||!p.version.equals(requested.version)||!FacePolicy.eligible(requested)||
-                    (p.requested!=null&&(!Objects.equals(p.requested.type,requested.type)||!Objects.equals(p.requested.expandType,requested.expandType))))throw new Core.Fault("DELETE_PREPARATION_CHANGED");
+                TlvView.Face requested=null;int count=0;String key=Wire.resourceIdKey(p.id);
+                for(TlvView.Face f:faces)if(key.equals(Wire.resourceIdKey(f.id))){requested=f;count++;}
+                if(count!=1||requested==null||!p.id.equals(requested.id)||!p.version.equals(requested.version)||!FacePolicy.canDelete(requested)||
+                    (p.requested!=null&&(p.requested.emptyVersionObserved!=requested.emptyVersionObserved||!Objects.equals(p.requested.type,requested.type)||
+                        !Objects.equals(p.requested.expandType,requested.expandType))))throw new Core.Fault("DELETE_PREPARATION_CHANGED");
                 preparationReady(p,requested);
             }catch(IOException e){preparationFailed(p,Core.code(e),false);throw e;}
         }
@@ -730,12 +767,12 @@ public final class WatchfaceManager {
             boolean postObserved=r.direct()?r.directState.postObserved:r.state.postObserved;
             if(active==r&&postObserved)connection.delay(()->{if(active==r)try{requestList(r);}catch(IOException e){failActive(Core.code(e),null);}},q.generation<(r.direct()?r.directState.postGeneration:r.state.postGeneration)?1:1500);
         }else if(op instanceof Delete){
-            Delete d=(Delete)op;Set<String> ids=new HashSet<>();for(TlvView.Face f:faces)ids.add(f.id);
-            if(ids.containsAll(d.otherIds))d.state.list(faces,q.generation,true,q.serial);else{d.state.consecutiveAbsences=0;d.state.reason="DELETE_NON_TARGET_LIST_INCOMPLETE";}
+            Delete d=(Delete)op;
+            d.state.list(faces,q.generation,true,q.serial,ids.containsAll(d.otherIds),ids.contains(Wire.resourceIdKey(d.id)),parsed.incompleteCurrentCount());
             show(d);finish(d);
             if(active==d)connection.delay(()->{if(active==d)try{requestList(d);}catch(IOException e){failActive(Core.code(e),null);}},q.generation<d.state.signalGeneration?1:d.state.consecutiveAbsences==1?500:1500);
         }else{
-            Activate a=(Activate)op;a.state.list(faces,q.generation,true,q.serial);show(a);finish(a);
+            Activate a=(Activate)op;a.state.list(faces,q.generation,true,q.serial,ids.contains(Wire.resourceIdKey(a.id)),parsed.incompleteCurrentCount());show(a);finish(a);
             if(active==a)connection.delay(()->{if(active==a)try{requestList(a);}catch(IOException e){failActive(Core.code(e),null);}},1500);
         }}
         if(active==null)requestNames();
@@ -755,14 +792,15 @@ public final class WatchfaceManager {
     }
     private void cancelNames(){NamesRun run=namesRun;namesRun=null;if(run!=null)run.state.cancel();}
     private void requestNames(){try{
-        if(latest.isEmpty()||!connection.watchfacesReady()||!connection.capabilities().hasCommand(0x27,6))return;
-        if(namesRun==null||namesRun.epoch!=connection.epoch()||namesRun.sourceFaces!=latest){
-            cancelNames();namesRun=new NamesRun(connection.epoch(),latest,names.keySet(),"zh".equals(Locale.getDefault().getLanguage())?2:1);
+        long epoch=connection.epoch();
+        if(latest.isEmpty()||listEpoch!=epoch||reconnectRequired(epoch)||!connection.watchfacesReady()||!connection.capabilities().hasCommand(0x27,6))return;
+        if(namesRun==null||namesRun.epoch!=epoch||namesRun.sourceFaces!=latest){
+            cancelNames();namesRun=new NamesRun(epoch,latest,names.keySet(),"zh".equals(Locale.getDefault().getLanguage())?2:1);
         }
         advanceNames(namesRun);
     }catch(IOException e){log.record("NAMES_UNAVAILABLE","code="+Core.code(e));}}
     private void advanceNames(NamesRun run){
-        if(run==null||namesRun!=run||run.epoch!=connection.epoch()||run.sourceFaces!=latest||!connection.watchfacesReady()||busy()||query!=null)return;
+        if(run==null||namesRun!=run||run.epoch!=connection.epoch()||reconnectRequired(run.epoch)||run.sourceFaces!=latest||!connection.watchfacesReady()||busy()||query!=null)return;
         NameQueryState.Batch batch=run.state.next(SystemClock.elapsedRealtime());if(batch==null)return;
         try{
             connection.sendControl(0x27,6,WireNames.request(batch.faces,run.language));
@@ -780,7 +818,7 @@ public final class WatchfaceManager {
     }
     private void handleNames(WireNames.Response response,long epoch,int bytes){
         NamesRun run=namesRun;
-        if(run==null||run.epoch!=epoch||run.sourceFaces!=latest){log.record("NAMES_REPLY_IGNORED","bytes="+bytes+" current_owner=false");return;}
+        if(run==null||run.epoch!=epoch||reconnectRequired(epoch)||run.sourceFaces!=latest){log.record("NAMES_REPLY_IGNORED","bytes="+bytes+" current_owner=false");return;}
         Map<String,String> found=run.state.accept(response);int added=0;
         for(TlvView.Face face:latest){String name=found.get(face.id);if(name!=null&&names.putIfAbsent(face.id+"_"+face.version,Core.clean(name))==null)added++;}
         log.record("NAMES_BATCH_RESPONSE","received_ids="+response.ids.size()+" matched_names="+added+" unanswered_ids="+run.state.unanswered()+" malformed_names_skipped="+response.malformedNameCount+" bytes="+bytes+" names_only=true no_requery=true");

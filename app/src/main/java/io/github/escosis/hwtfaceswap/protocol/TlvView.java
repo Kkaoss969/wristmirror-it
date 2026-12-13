@@ -103,10 +103,14 @@ public final class TlvView {
         public final Long type,expandType;
         /** Nonzero only for extended IDs verified by the modern list reader; only activation may address them. */
         public final int extendedIdBytes;
+        /** Exact zero-length version field from a verified modern inventory, not an omitted tag. */
+        public final boolean emptyVersionObserved;
 
-        public Face(String id,String version,Long type,Long expand) { this(id,version,type,expand,0); }
-        Face(String id,String version,Long type,Long expand,int extendedIdBytes) {
+        public Face(String id,String version,Long type,Long expand) { this(id,version,type,expand,0,false); }
+        Face(String id,String version,Long type,Long expand,int extendedIdBytes) { this(id,version,type,expand,extendedIdBytes,false); }
+        Face(String id,String version,Long type,Long expand,int extendedIdBytes,boolean emptyVersionObserved) {
             this.id=id;this.version=version;this.type=type;this.expandType=expand;this.extendedIdBytes=extendedIdBytes;
+            this.emptyVersionObserved=emptyVersionObserved;
         }
 
         public boolean validResource() {

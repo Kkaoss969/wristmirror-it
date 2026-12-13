@@ -7,6 +7,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.HashSet;
 
 /** 独立处理原生运动健康 TLV 数据体与观察；不含 Android、厂商调用、帧封装、加密或 app-ID 猜测。 */
 public final class Wire {
@@ -53,31 +55,35 @@ public final class Wire {
     /** 仅生成 TLV 数据体；原生命令与传输层另行提供 0x27/0x03 及原有帧封装。 */
     public static byte[] operation(String id, String ver) throws IOException {
         Core.resource(id, ver);
-        return selectInstalled(id, ver);
+        return installedOperation(id, ver, 1);
     }
 
     /** Activation only: preserve the exact ID and original version from the owned modern list. */
     public static byte[] activation(TlvView.Face face) throws IOException {
         if (!FacePolicy.canActivate(face)) throw new Core.Fault("SELECT_EXISTING_ACTIVATABLE_FACE");
-        return FacePolicy.canActivateExtendedId(face) ? selectInstalled(face.id, face.version) : operation(face.id, face.version);
+        return FacePolicy.canActivateExtendedId(face) || FacePolicy.observedEmptyVersion(face)
+                ? installedOperation(face.id, face.version, 1) : operation(face.id, face.version);
     }
 
-    private static byte[] selectInstalled(String id, String ver) throws IOException {
+    private static byte[] installedOperation(String id, String ver, int op) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         append(out, 1, id.getBytes(StandardCharsets.US_ASCII));
         append(out, 2, ver.getBytes(StandardCharsets.US_ASCII));
-        append(out, 3, new byte[] { 1 });
+        append(out, 3, new byte[] { (byte) op });
         return out.toByteArray();
     }
 
     /** 原生删除使用实际已安装版本与 op2，绝不上传文件或追加授权。 */
     public static byte[] deletion(String id, String ver) throws IOException {
         Core.resource(id, ver);
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        append(out, 1, id.getBytes(StandardCharsets.US_ASCII));
-        append(out, 2, ver.getBytes(StandardCharsets.US_ASCII));
-        append(out, 3, new byte[] { 2 });
-        return out.toByteArray();
+        return installedOperation(id, ver, 2);
+    }
+
+    /** Only a verified, explicitly empty installed version may produce an empty tag 02. */
+    public static byte[] deletion(TlvView.Face face) throws IOException {
+        if (!FacePolicy.canDelete(face)) throw new Core.Fault("SELECT_EXISTING_DELETABLE_FACE");
+        return FacePolicy.observedEmptyVersion(face)
+                ? installedOperation(face.id, face.version, 2) : deletion(face.id, face.version);
     }
 
     /** 原生 0x27/0x01 数据体；不请求或编造未知的 mode/sync 字段。 */
@@ -172,7 +178,7 @@ public final class Wire {
         return readFaces(fields, false).faces;
     }
 
-    /** Partial rows are display-only observations, never a complete device inventory. */
+    /** Separates complete operation targets from identities observed without a version. */
     public static final class FaceListObservation {
         public final List<TlvView.Face> faces;
         public final List<IncompleteFace> incompleteEntries;
@@ -184,30 +190,59 @@ public final class Wire {
             this.unknownEntries = unknownEntries;
         }
         public boolean complete() { return incompleteEntries.isEmpty() && (extendedIdRows == 0 || unknownEntries == 0); }
+        /** null 表示不能核实每一行的 ID；已知但缺版本的行仍占用其 ID。 */
+        public Set<String> partialInventoryIds() {
+            if (unknownEntries != 0 || hasOverlongText()) return null;
+            Set<String> ids = new HashSet<String>();
+            for (TlvView.Face face : faces) if (!observedFace(face) || !ids.add(resourceIdKey(face.id))) return null;
+            for (IncompleteFace entry : incompleteEntries) {
+                if (entry.representedWithEmptyVersion) continue;
+                if (entry.observedId == null || entry.missingId || !ids.add(resourceIdKey(entry.observedId))) return null;
+            }
+            return Collections.unmodifiableSet(ids);
+        }
+        /** Counts current markers not represented in faces; -1 means at least one is unknown. */
+        public int incompleteCurrentCount() {
+            int count = 0;
+            for (IncompleteFace entry : incompleteEntries) {
+                if (entry.representedWithEmptyVersion) continue;
+                if (!observedUnsignedNumber(entry.observedType)) return -1;
+                if ((entry.observedType & FacePolicy.CURRENT) != 0) count++;
+            }
+            return count;
+        }
         public boolean hasOverlongText() {
             for (IncompleteFace entry : incompleteEntries) if (entry.overlongText()) return true;
             return false;
         }
     }
 
-    /** Incomplete entries remain non-targets; only bounded decimal resource IDs are retained for diagnostics. */
+    /** Conservatively compare numeric identities for conflicts/absence; never rewrite a transmitted ID. */
+    public static String resourceIdKey(String id) {
+        return id.matches("[0-9]{1,32}") ? id.replaceFirst("^0+(?!$)", "") : id;
+    }
+
+    /** Incomplete entries are not complete resource keys, but can establish ID occupancy. */
     public static final class IncompleteFace {
         public final int index, idBytes, versionBytes;
         public final boolean missingId, missingVersion, missingType;
         public final String tags, observedId;
         public final Long observedType;
-        private IncompleteFace(int index, String id, int idBytes, int versionBytes, Long type, String tags) {
+        public final boolean representedWithEmptyVersion;
+        private IncompleteFace(int index, String id, int idBytes, int versionBytes, Long type, String tags,
+                               boolean representedWithEmptyVersion) {
             this.index = index; this.idBytes = idBytes; this.versionBytes = versionBytes;
             missingId = idBytes <= 0; missingVersion = versionBytes <= 0; missingType = type == null; this.tags = tags;
             observedId = id != null && id.matches("[0-9]{1,11}") ? id : null;
             observedType = type;
+            this.representedWithEmptyVersion = representedWithEmptyVersion;
         }
         private boolean overlongText() { return idBytes > MAX_TEXT_BYTES || versionBytes > MAX_TEXT_BYTES; }
         public String summary() {
             return "entry_index=" + index + " missing_id=" + missingId + " missing_version=" + missingVersion +
                     " missing_type=" + missingType + " id_bytes=" + idBytes + " version_bytes=" + versionBytes +
                     " overlong_text=" + overlongText() + " observed_id=" + observedId + " observed_type=" + observedType +
-                    " id_only_not_resource_key=true tags=" + tags;
+                    " explicit_empty_version_observed=" + representedWithEmptyVersion + " tags=" + tags;
         }
     }
 
@@ -257,7 +292,7 @@ public final class Wire {
     // Shared validation of post-operation observations, distinct from command target validation.
     static boolean observedFace(TlvView.Face face) {
         return face != null && (face.extendedIdBytes != 0 || observedShortText(face.id))
-                && observedShortText(face.version) && observedUnsignedNumber(face.type)
+                && (observedShortText(face.version) || FacePolicy.observedEmptyVersion(face)) && observedUnsignedNumber(face.type)
                 && (face.expandType == null || observedUnsignedNumber(face.expandType));
     }
 
@@ -282,7 +317,7 @@ public final class Wire {
     }
 
     private static FaceListObservation readFaces(List<TlvView.Part> fields, boolean allowIncomplete, boolean classic,
-                                                 boolean allowExtendedId) throws IOException {
+                                                 boolean verifiedModernReply) throws IOException {
         TlvView.Part root = unique(fields, 0x81);
         if (root == null) throw new Core.Fault("WIRE_FACE_LIST_ROOT_MISSING");
         Budget budget = new Budget();
@@ -305,7 +340,7 @@ public final class Wire {
             Long type = allowIncomplete ? observedNumber(data, 5) : number(data, 5);
             Long expand = number(data, 7);
             int extendedIdBytes = 0;
-            if (allowExtendedId && id == null) {
+            if (verifiedModernReply && id == null) {
                 id = extendedListId(idField, ver, type, expand);
                 if (id != null) {
                     extendedIdBytes = bytes(idField);
@@ -314,7 +349,10 @@ public final class Wire {
             }
             if (id == null || ver == null || type == null) {
                 if (!allowIncomplete) throw new Core.Fault("WIRE_FACE_REQUIRED_FIELD_MISSING");
-                incomplete.add(new IncompleteFace(index, id, bytes(idField), bytes(versionField), type, TlvView.tags(data)));
+                boolean emptyObserved = verifiedModernReply && bytes(versionField) == 0 && id != null
+                        && id.matches("[0-9]{1,11}") && observedUnsignedNumber(type);
+                incomplete.add(new IncompleteFace(index, id, bytes(idField), bytes(versionField), type, TlvView.tags(data), emptyObserved));
+                if (emptyObserved) out.add(new TlvView.Face(id, "", type, expand, 0, true));
             } else {
                 out.add(new TlvView.Face(id, ver, type, expand, extendedIdBytes));
             }

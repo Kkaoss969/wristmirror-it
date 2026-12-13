@@ -52,6 +52,7 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.icon.MiuixIcons
 import top.yukonga.miuix.kmp.icon.basic.ArrowRight
 import top.yukonga.miuix.kmp.preference.ArrowPreference
+import top.yukonga.miuix.kmp.preference.SwitchPreference
 import top.yukonga.miuix.kmp.theme.LocalDismissState
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.window.WindowDialog
@@ -83,6 +84,9 @@ internal fun DeviceScreen(
     onConnect: (NearbyWatch, String) -> Unit,
     onOpenFaces: () -> Unit,
     onWindowExpandedChange: (Boolean) -> Unit = {},
+    onOpenDiscovery: () -> Unit = {},
+    pendingDiscoveryPick: NearbyWatch? = null,
+    onConsumeDiscoveryPick: () -> Unit = {},
     scrollModifier: Modifier = Modifier,
 ) {
     var dialog by remember { mutableStateOf<DeviceDialog?>(null) }
@@ -90,13 +94,14 @@ internal fun DeviceScreen(
     var pendingWindow by remember { mutableStateOf<PendingDeviceWindow?>(null) }
     var selectionRequest by remember { mutableStateOf<DeviceSelectionRequest?>(null) }
     var historyIdConnectRequest by remember { mutableStateOf<HistoryIdConnectRequest?>(null) }
-    var query by remember { mutableStateOf("") }
     val latestState by rememberUpdatedState(state)
     val latestContext by rememberUpdatedState(LocalContext.current)
     val latestActions by rememberUpdatedState(actions)
     val latestOnScan by rememberUpdatedState(onScan)
     val latestOnConnect by rememberUpdatedState(onConnect)
     val latestOnOpenFaces by rememberUpdatedState(onOpenFaces)
+    val latestOnOpenDiscovery by rememberUpdatedState(onOpenDiscovery)
+    val latestOnConsumeDiscoveryPick by rememberUpdatedState(onConsumeDiscoveryPick)
     val callbackOwner = remember { java.util.concurrent.atomic.AtomicBoolean(true) }
     val dialogEpoch = remember { java.util.concurrent.atomic.AtomicLong(0L) }
     val focusManager = LocalFocusManager.current
@@ -158,7 +163,6 @@ internal fun DeviceScreen(
         historyIdConnectRequest = null
         exitingDialog = retain
         dialogEpoch.incrementAndGet()
-        if (opened?.window == DeviceWindow.DISCOVERY && latestState.scanning) latestActions.stopScan()
         focusManager.clearFocus()
         keyboardController?.hide()
     }
@@ -243,12 +247,11 @@ internal fun DeviceScreen(
             canRetainDeviceWindow(expected.source, current, callbackOwner.get()) && canSelectWatch(current) &&
             (current.connectionFormRevision == expected.observedRevision || current.connectionFormRevision == expected.expectedRevision)
 
+    // 「添加设备」现在打开独立页面；这里只做资格核对，不再创建发现弹窗。
     fun openDiscovery() {
         if (!callbackOwner.get() || !canSelectWatch(latestState)) return
         closeDialog()
-        query = ""
-        dialog = newDialog(DeviceWindow.DISCOVERY)
-        latestOnScan()
+        latestOnOpenDiscovery()
     }
 
     fun openSelectedWindow(window: DeviceWindow, expectedAddress: String) {
@@ -322,6 +325,18 @@ internal fun DeviceScreen(
         latestActions.selectDevice(device)
         latestActions.setHuaweiId(enteredId)
         latestOnConnect(device, enteredId)
+    }
+
+    LaunchedEffect(pendingDiscoveryPick) {
+        val chosen = pendingDiscoveryPick ?: return@LaunchedEffect
+        val current = latestState
+        if (!callbackOwner.get() || !canSelectWatch(current) || UiPolicy.isUnpairTarget(current, chosen.address)) {
+            latestOnConsumeDiscoveryPick()
+            return@LaunchedEffect
+        }
+        // chooseWatch 只接受本次扫描或历史中的地址，随后仍走原有选择与华为 ID 配置。
+        chooseWatch(chosen, reconnect = false)
+        latestOnConsumeDiscoveryPick()
     }
 
     LaunchedEffect(selectionRequest, state.selectedDeviceAddress, state.connectionFormRevision, state.connectionEpoch,
@@ -526,22 +541,7 @@ internal fun DeviceScreen(
         val show = isCurrentWindow(dialogToRender, state)
         val handoff = pendingWindow?.takeIf { effectivePending && it.afterExit == dialogToRender }
         when (dialogToRender.window) {
-            DeviceWindow.DISCOVERY -> DiscoveryDialog(
-                state = state,
-                query = query,
-                show = show,
-                incarnation = dialogToRender.epoch,
-                onQueryChange = { if (isCurrentWindow(dialogToRender)) query = it },
-                onScan = {
-                    if (isCurrentWindow(dialogToRender)) {
-                        if (latestState.scanning) latestActions.stopScan()
-                        else if (canSelectWatch(latestState)) latestOnScan()
-                    }
-                },
-                onChoose = { chooseWatch(it, reconnect = false, expectedWindow = dialogToRender) },
-                onDismiss = { if (isCurrentWindow(dialogToRender)) closeDialog(animateExit = true) },
-                onDismissFinished = { finishDialogExit(dialogToRender) },
-            )
+            DeviceWindow.DISCOVERY -> Unit // 独立发现页替代原弹窗；旧枚举仍保留供既有窗口守卫使用
             DeviceWindow.HUAWEI_ID -> {
                 val address = dialogToRender.address
                 if (address != null) HuaweiIdDialog(
@@ -832,109 +832,3 @@ private fun HistoryWatchPreference(device: NearbyWatch, summary: String, enabled
     }
 }
 
-@Composable
-private fun WatchPreference(device: NearbyWatch, summary: String, enabled: Boolean, onClick: () -> Unit) {
-    ArrowPreference(
-        title = device.name.ifBlank { Tr.tr("未命名手表", "Watch senza nome", "Unnamed watch", "Reloj sin nombre", "Montre sans nom", "Relógio sem nome", "Relógio sem nome", "Часовник без име", "Adsız saat", "Unbenannte Uhr", "Часы без имени") }.uiText(),
-        summary = summary,
-        startAction = { IconTile(WatchIcons.Watch) },
-        bottomAction = { DeviceAddress(device.address) },
-        enabled = enabled,
-        onClick = onClick,
-    )
-}
-
-private data class DiscoveryPresentation(
-    val devices: List<NearbyWatch>,
-    val selectedAddress: String?,
-    val scanning: Boolean,
-    val canSelect: Boolean,
-    val query: String,
-)
-
-@Composable
-private fun DiscoveryDialog(
-    state: AppUiState,
-    query: String,
-    show: Boolean,
-    incarnation: Long,
-    onQueryChange: (String) -> Unit,
-    onScan: () -> Unit,
-    onChoose: (NearbyWatch) -> Unit,
-    onDismiss: () -> Unit,
-    onDismissFinished: () -> Unit,
-) {
-    // 不保留 AppUiState（其中含选中设备 ID）；正常关闭时只冻结最后非敏感展示。
-    val currentPresentation = DiscoveryPresentation(state.devices, state.selectedDeviceAddress, state.scanning, canSelectWatch(state), query)
-    var lastPresentation by remember(incarnation) { mutableStateOf(currentPresentation) }
-    SideEffect { if (show) lastPresentation = currentPresentation }
-    val presentation = if (show) currentPresentation else lastPresentation
-    val filter = presentation.query.trim()
-    val visibleDevices = presentation.devices.filter {
-        filter.isBlank() || it.name.contains(filter, ignoreCase = true) || it.address.contains(filter, ignoreCase = true)
-    }
-    WindowDialog(show = show, title = Tr.tr("添加设备", "Aggiungi dispositivo", "Add device", "Añadir dispositivo", "Ajouter un appareil", "Adicionar dispositivo", "Adicionar dispositivo", "Добавяне на устройство", "Cihaz ekle", "Gerät hinzufügen", "Добавить устройство"), onDismissRequest = onDismiss, onDismissFinished = onDismissFinished) {
-        val dismiss = LocalDismissState.current
-        LazyColumn(
-            modifier = Modifier.fillMaxWidth().heightIn(max = 520.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item(key = "search") {
-                MiuixField(
-                    value = presentation.query,
-                    onValueChange = onQueryChange,
-                    label = Tr.tr("设备名称或蓝牙地址", "Nome del dispositivo o indirizzo Bluetooth", "Device name or Bluetooth address", "Nombre del dispositivo o dirección Bluetooth", "Nom de l'appareil ou adresse Bluetooth", "Nome do dispositivo ou endereço Bluetooth", "Nome do dispositivo ou endereço Bluetooth", "Име на устройството или Bluetooth адрес", "Cihaz adı veya Bluetooth adresi", "Gerätename oder Bluetooth-Adresse", "Имя устройства или адрес Bluetooth"),
-                    leadingIcon = {
-                        Icon(WatchIcons.Search, contentDescription = null, tint = MiuixTheme.colorScheme.onSurfaceVariantSummary)
-                    },
-                )
-                Spacer(Modifier.height(12.dp))
-                ActionButton(
-                    text = if (presentation.scanning) Tr.tr("停止搜索", "Interrompi ricerca", "Stop searching", "Detener búsqueda", "Arrêter la recherche", "Parar pesquisa", "Parar busca", "Спиране на търсенето", "Aramayı durdur", "Suche beenden", "Остановить поиск") else Tr.tr("搜索附近手表", "Cerca watch nelle vicinanze", "Search nearby watches", "Buscar relojes cercanos", "Rechercher des montres à proximité", "Procurar relógios próximos", "Procurar relógios por perto", "Търсене на часовници наблизо", "Yakındaki saatleri ara", "Uhren in der Nähe suchen", "Искать часы поблизости"),
-                    onClick = onScan,
-                    modifier = Modifier.fillMaxWidth(),
-                    primary = !presentation.scanning,
-                    enabled = presentation.scanning || presentation.canSelect,
-                )
-                Spacer(Modifier.height(10.dp))
-                MutedText(if (presentation.scanning) Tr.tr("正在搜索，点击设备即可配置并连接。", "Ricerca in corso, tocca un dispositivo per configurarlo e connetterti.", "Searching, tap a device to configure it and connect.", "Buscando, toca un dispositivo para configurarlo y conectarte.", "Recherche en cours, touchez un appareil pour le configurer et vous connecter.", "A procurar, toque num dispositivo para o configurar e ligar.", "Procurando, toque em um dispositivo para configurar e conectar.", "Търсене, докоснете устройство, за да го настроите и да се свържете.", "Aranıyor, yapılandırıp bağlanmak için bir cihaza dokunun.", "Suche läuft, tippe auf ein Gerät, um es einzurichten und zu verbinden.", "Идёт поиск, нажмите на устройство, чтобы настроить его и подключиться.") else Tr.tr("选择一个手表，为它配置华为 ID。", "Seleziona un watch e configura il suo ID Huawei.", "Select a watch and configure its Huawei ID.", "Selecciona un reloj y configura su ID de Huawei.", "Sélectionnez une montre et configurez son ID Huawei.", "Selecione um relógio e configure o seu ID Huawei.", "Selecione um relógio e configure o ID Huawei dele.", "Изберете часовник и настройте неговия Huawei ID.", "Bir saat seçin ve Huawei ID'sini yapılandırın.", "Wähle eine Uhr aus und richte ihre Huawei-ID ein.", "Выберите часы и настройте для них Huawei ID."))
-            }
-            if (visibleDevices.isEmpty()) {
-                item(key = "empty") {
-                    SectionCard {
-                        Text(
-                            when {
-                                filter.isNotBlank() && presentation.devices.isNotEmpty() -> Tr.tr("没有匹配设备", "Nessun dispositivo corrispondente", "No matching devices", "Ningún dispositivo coincide", "Aucun appareil correspondant", "Nenhum dispositivo corresponde", "Nenhum dispositivo corresponde", "Няма съвпадащи устройства", "Eşleşen cihaz yok", "Keine passenden Geräte", "Нет подходящих устройств")
-                                presentation.scanning -> Tr.tr("正在寻找你的手表", "Ricerca del tuo watch in corso", "Looking for your watch", "Buscando tu reloj", "Recherche de votre montre", "À procura do seu relógio", "Procurando seu relógio", "Търсене на вашия часовник", "Saatiniz aranıyor", "Deine Uhr wird gesucht", "Поиск ваших часов")
-                                else -> Tr.tr("还没有发现设备", "Ancora nessun dispositivo trovato", "No devices found yet", "Aún no se ha encontrado ningún dispositivo", "Aucun appareil trouvé pour l'instant", "Ainda não foi encontrado nenhum dispositivo", "Nenhum dispositivo encontrado ainda", "Още не са намерени устройства", "Henüz cihaz bulunamadı", "Noch keine Geräte gefunden", "Устройства ещё не найдены")
-                            },
-                            style = MiuixTheme.textStyles.headline1,
-                            fontWeight = FontWeight.Medium,
-                        )
-                        Spacer(Modifier.height(8.dp))
-                        MutedText(
-                            if (filter.isNotBlank() && presentation.devices.isNotEmpty()) Tr.tr("试试其他名称或清空筛选内容。", "Prova un altro nome o svuota il filtro.", "Try another name or clear the filter.", "Prueba otro nombre o borra el filtro.", "Essayez un autre nom ou effacez le filtre.", "Experimente outro nome ou limpe o filtro.", "Tente outro nome ou limpe o filtro.", "Опитайте друго име или изчистете филтъра.", "Başka bir ad deneyin veya filtreyi temizleyin.", "Versuche einen anderen Namen oder leere den Filter.", "Попробуйте другое имя или очистите фильтр.")
-                            else Tr.tr("让手表靠近手机并开启蓝牙，保持设备可被发现。", "Avvicina il watch al telefono, attiva il Bluetooth e rendi il dispositivo rilevabile.", "Bring the watch close to the phone, turn on Bluetooth and make the device discoverable.", "Acerca el reloj al teléfono, activa el Bluetooth y haz que el dispositivo sea visible.", "Approchez la montre du téléphone, activez le Bluetooth et rendez l'appareil visible.", "Aproxime o relógio do telemóvel, ligue o Bluetooth e torne o dispositivo visível.", "Aproxime o relógio do celular, ligue o Bluetooth e deixe o dispositivo visível.", "Приближете часовника до телефона, включете Bluetooth и направете устройството видимо.", "Saati telefona yaklaştırın, Bluetooth'u açın ve cihazı görünür yapın.", "Halte die Uhr nah ans Handy, schalte Bluetooth ein und mach das Gerät sichtbar.", "Поднесите часы к телефону, включите Bluetooth и сделайте устройство видимым."),
-                        )
-                    }
-                }
-            } else {
-                items(visibleDevices, key = { it.address }) { device ->
-                    Card(Modifier.fillMaxWidth()) {
-                        WatchPreference(
-                            device = device,
-                            summary = when {
-                                device.address.equals(presentation.selectedAddress, true) -> Tr.tr("已选择，点击配置华为 ID", "Selezionato, tocca per configurare l'ID Huawei", "Selected, tap to configure the Huawei ID", "Seleccionado, toca para configurar el ID de Huawei", "Sélectionné, touchez pour configurer l'ID Huawei", "Selecionado, toque para configurar o ID Huawei", "Selecionado, toque para configurar o ID Huawei", "Избрано, докоснете, за да настроите Huawei ID", "Seçildi, Huawei ID'yi yapılandırmak için dokunun", "Ausgewählt, tippe, um die Huawei-ID einzurichten", "Выбрано, нажмите, чтобы настроить Huawei ID")
-                                device.bonded -> Tr.tr("已配对，点击选择并配置华为 ID", "Abbinato, tocca per selezionarlo e configurare l'ID Huawei", "Paired, tap to select it and configure the Huawei ID", "Emparejado, toca para seleccionarlo y configurar el ID de Huawei", "Associé, touchez pour le sélectionner et configurer l'ID Huawei", "Emparelhado, toque para o selecionar e configurar o ID Huawei", "Pareado, toque para selecionar e configurar o ID Huawei", "Сдвоено, докоснете, за да го изберете и настроите Huawei ID", "Eşleştirildi, seçip Huawei ID'yi yapılandırmak için dokunun", "Gekoppelt, tippe, um es auszuwählen und die Huawei-ID einzurichten", "Сопряжено, нажмите, чтобы выбрать и настроить Huawei ID")
-                                else -> Tr.tr("点击选择并配置华为 ID", "Tocca per selezionarlo e configurare l'ID Huawei", "Tap to select it and configure the Huawei ID", "Toca para seleccionarlo y configurar el ID de Huawei", "Touchez pour le sélectionner et configurer l'ID Huawei", "Toque para o selecionar e configurar o ID Huawei", "Toque para selecionar e configurar o ID Huawei", "Докоснете, за да го изберете и настроите Huawei ID", "Seçip Huawei ID'yi yapılandırmak için dokunun", "Tippe, um es auszuwählen und die Huawei-ID einzurichten", "Нажмите, чтобы выбрать и настроить Huawei ID")
-                            },
-                            enabled = presentation.canSelect,
-                            onClick = { onChoose(device) },
-                        )
-                    }
-                }
-            }
-            item(key = "close") { ActionButton(Tr.tr("关闭", "Chiudi", "Close", "Cerrar", "Fermer", "Fechar", "Fechar", "Затваряне", "Kapat", "Schließen", "Закрыть"), onClick = { dismiss?.invoke() }, modifier = Modifier.fillMaxWidth()) }
-        }
-    }
-}

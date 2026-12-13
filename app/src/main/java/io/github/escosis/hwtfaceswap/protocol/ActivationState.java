@@ -27,19 +27,22 @@ public final class ActivationState {
 
     /** Captures the original installed resource key; no version increment is performed. */
     public ActivationState(String id, String version) throws IOException {
-        this(id, version, 0);
+        this(id, version, 0, false);
     }
 
     public ActivationState(TlvView.Face face) throws IOException {
-        this(face.id, face.version, FacePolicy.canActivateExtendedId(face) ? face.extendedIdBytes : 0);
+        this(face.id, face.version, FacePolicy.canActivateExtendedId(face) ? face.extendedIdBytes : 0,
+                FacePolicy.observedEmptyVersion(face));
     }
 
     public final int extendedIdBytes;
-    private ActivationState(String id, String version, int extendedIdBytes) throws IOException {
-        if (extendedIdBytes == 0) Core.resource(id, version);
+    private final boolean emptyVersionObserved;
+    private ActivationState(String id, String version, int extendedIdBytes, boolean emptyVersionObserved) throws IOException {
+        if (extendedIdBytes == 0 && !emptyVersionObserved) Core.resource(id, version);
         this.id = id;
         this.version = version;
         this.extendedIdBytes = extendedIdBytes;
+        this.emptyVersionObserved=emptyVersionObserved;
     }
 
     public String diagnosticId() {
@@ -60,7 +63,7 @@ public final class ActivationState {
         operationError = error;
         need = transferNeed;
         operationEcho = echo;
-        if (error != null && error.longValue() != 0) {
+        if (error != null && error.longValue() != 0 && !(emptyVersionObserved && error.longValue() == 100000)) {
             fail("ACTIVATION_OPERATION_ERROR", error);
             return Action.NONE;
         }
@@ -111,6 +114,12 @@ public final class ActivationState {
      * A still-noncurrent/ambiguous list waits for the owner's bounded polling, with no action.
      */
     public void list(List<TlvView.Face> faces, int generation, boolean ownQuery, long serial) {
+        list(faces, generation, ownQuery, serial, false, 0);
+    }
+
+    /** Unversioned rows are not targets, but their observed current bits still count. */
+    public void list(List<TlvView.Face> faces, int generation, boolean ownQuery, long serial,
+                     boolean targetIdObserved, int incompleteCurrentCount) {
         if (terminal() || phase != Phase.WAIT_LIST || !operationObserved
                 || signalGeneration <= 0 || !ownQuery || generation != signalGeneration
                 || serial <= 0 || serial <= lastObservedQuery) return;
@@ -124,10 +133,11 @@ public final class ActivationState {
             fail("ACTIVATION_LIST_MISSING", null);
             return;
         }
-        if (faces.size() > TlvView.MAX_FIELDS) {
+        if (incompleteCurrentCount < -1 || incompleteCurrentCount > TlvView.MAX_FIELDS - faces.size()) {
             fail("ACTIVATION_LIST_LIMIT", null);
             return;
         }
+        currentCount = Math.max(0, incompleteCurrentCount);
         TlvView.Face target = null;
         for (TlvView.Face face : faces) {
             if (!Wire.observedFace(face)) {
@@ -141,7 +151,7 @@ public final class ActivationState {
             if (FacePolicy.current(face)) currentCount++;
         }
         if (targetCount == 0) {
-            fail("ACTIVATION_TARGET_ID_ABSENT", null);
+            fail(targetIdObserved ? "ACTIVATION_TARGET_DETAILS_UNCONFIRMED" : "ACTIVATION_TARGET_ID_ABSENT", null);
             return;
         }
         if (targetCount != 1) {
@@ -158,11 +168,12 @@ public final class ActivationState {
             fail("ACTIVATION_TARGET_NO_LONGER_ACTIVATABLE", null);
             return;
         }
-        if (current && currentCount == 1) {
+        if (current && currentCount == 1 && incompleteCurrentCount >= 0) {
             phase = Phase.ACTIVATED;
             reason = "ACTIVATION_FRESH_LIST_TARGET_CURRENT_VISUAL_CHECK_REQUIRED";
         } else {
-            reason = currentCount > 1 ? "ACTIVATION_WAIT_UNIQUE_CURRENT_MARKER"
+            reason = incompleteCurrentCount < 0 ? "ACTIVATION_WAIT_ALL_CURRENT_MARKERS"
+                    : currentCount > 1 ? "ACTIVATION_WAIT_UNIQUE_CURRENT_MARKER"
                     : "ACTIVATION_TARGET_NOT_CURRENT_WAIT_NEW_LIST";
         }
     }

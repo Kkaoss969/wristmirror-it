@@ -67,7 +67,12 @@ public final class ReplacementState {
     public void timeout(){if(!terminal()){phase=Phase.TIMED_OUT;reason="TIMEOUT_NOT_INSTALL_VERDICT";}}
     public void list(List<TlvView.Face> faces,int queryGeneration,boolean ownQuery) {
         listObservations++;listed=false;current=false;
-        for(TlvView.Face face:faces)if(matches(face.id,face.version)){listed=true;if(face.type!=null)current=(face.type.longValue()&1)!=0;}
+        String targetKey=Wire.resourceIdKey(id);int count=0;
+        for(TlvView.Face face:faces)if(targetKey.equals(Wire.resourceIdKey(face.id))){
+            count++;
+            if(matches(face.id,face.version)){listed=true;current=FacePolicy.current(face);}
+        }
+        if(count!=1){listed=false;current=false;}
         if(terminal())return;
         freshList=ownQuery && postObserved && postGeneration>0 && queryGeneration==postGeneration;
         maybeListed();

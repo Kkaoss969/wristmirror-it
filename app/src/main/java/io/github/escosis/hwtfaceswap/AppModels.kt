@@ -9,6 +9,7 @@ data class NearbyWatch(
     val bonded: Boolean,
     val rssi: Int? = null,
     val transport: String = Tr.tr("经典蓝牙", "Bluetooth classico", "Classic Bluetooth", "Bluetooth clásico", "Bluetooth classique", "Bluetooth clássico", "Bluetooth clássico", "Класически Bluetooth", "Klasik Bluetooth", "Klassisches Bluetooth", "Классический Bluetooth"),
+    /** 仅名称启发式，决定默认分组；不代表认证或表盘能力。 */
     val likelyHuawei: Boolean = true,
 ) {
     val addressLabel: String get() = address.ifBlank { Tr.tr("地址未提供", "Indirizzo non fornito", "Address not provided", "Dirección no proporcionada", "Adresse non fournie", "Endereço não fornecido", "Endereço não fornecido", "Не е посочен адрес", "Adres belirtilmedi", "Adresse nicht angegeben", "Адрес не указан") }
@@ -36,6 +37,7 @@ data class FaceItem(
     val selectable: Boolean = false,
     val kind: String = Tr.tr("类型未确认", "Tipo non confermato", "Type not confirmed", "Tipo no confirmado", "Type non confirmé", "Tipo não confirmado", "Tipo não confirmado", "Типът не е потвърден", "Tür doğrulanmadı", "Typ nicht bestätigt", "Тип не подтверждён"),
     val activatable: Boolean = false,
+    val deletable: Boolean = selectable,
 ) {
     val title: String get() = when (kind) {
         Tr.tr("趣味贴纸", "Adesivi divertenti", "Fun stickers", "Pegatinas divertidas", "Autocollants amusants", "Autocolantes divertidos", "Adesivos divertidos", "Забавни стикери", "Eğlenceli çıkartmalar", "Lustige Sticker", "Забавные стикеры"), Tr.tr("相册表盘", "Quadrante galleria", "Photo watch face", "Esfera de fotos", "Cadran photo", "Mostrador de fotos", "Mostrador de fotos", "Циферблат със снимки", "Fotoğraf kadranı", "Foto-Zifferblatt", "Циферблат с фото"), Tr.tr("视频表盘", "Quadrante video", "Video watch face", "Esfera de vídeo", "Cadran vidéo", "Mostrador de vídeo", "Mostrador de vídeo", "Видео циферблат", "Video kadranı", "Video-Zifferblatt", "Видеоциферблат") -> kind
@@ -136,6 +138,7 @@ data class AppUiState(
     val capability: Long? = null,
     val faces: List<FaceItem> = emptyList(),
     val listReady: Boolean = false,
+    val listComplete: Boolean = false,
     val listRefreshing: Boolean = false,
     val selectedId: String? = null,
     val source: SourceInfo? = null,
