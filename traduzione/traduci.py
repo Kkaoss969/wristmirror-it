@@ -39,6 +39,8 @@ ADATTA = [
      '"https://api.github.com/repos/Kkaoss969/wristmirror-it/releases/latest"'),
     ('app/src/main/java/io/github/escosis/hwtfaceswap/UpdateReleaseParser.kt', '"/Escosis/WristMirror/releases/tag/$tagName"', '"/Kkaoss969/wristmirror-it/releases/tag/$tagName"'),
     ('app/src/main/java/io/github/escosis/hwtfaceswap/UpdateReleaseParser.kt', '"/Escosis/WristMirror/releases/download/$tagName/"', '"/Kkaoss969/wristmirror-it/releases/download/$tagName/"'),
+    # dalla 1.2.2: una const val non può contenere Tr.tr (scelta a runtime); diventa una proprietà con getter
+    ('app/src/main/java/io/github/escosis/hwtfaceswap/ui/DiscoveryScreen.kt', 'private const val UNNAMED = Tr.tr(', 'private val UNNAMED: String get() = Tr.tr('),
 ]
 
 TR_KT = '''package io.github.escosis.hwtfaceswap

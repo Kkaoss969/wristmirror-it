@@ -75,7 +75,7 @@ internal data class DiscoverySections(
     val isEmpty: Boolean get() = history.isEmpty() && bonded.isEmpty() && available.isEmpty()
 }
 
-private const val UNNAMED = Tr.tr("未命名设备", "Dispositivo senza nome", "Unnamed device", "Dispositivo sin nombre", "Appareil sans nom", "Dispositivo sem nome", "Dispositivo sem nome", "Устройство без име", "Adsız cihaz", "Unbenanntes Gerät", "Устройство без имени")
+private val UNNAMED: String get() = Tr.tr("未命名设备", "Dispositivo senza nome", "Unnamed device", "Dispositivo sin nombre", "Appareil sans nom", "Dispositivo sem nome", "Dispositivo sem nome", "Устройство без име", "Adsız cihaz", "Unbenanntes Gerät", "Устройство без имени")
 
 /** 未命名设备显示地址，其余只显示名称。 */
 internal fun discoveryLabel(device: NearbyWatch): String =
